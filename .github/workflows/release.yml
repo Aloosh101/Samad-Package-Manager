@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            arch: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            arch: aarch64-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
+            os: ubuntu-latest
+            arch: armv7-linux-gnueabihf
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-latest
+            arch: i686-linux-gnu
+          - target: riscv64gc-unknown-linux-gnu
+            os: ubuntu-latest
+            arch: riscv64-linux-gnu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation dependencies
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            armv7-*)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq gcc-arm-linux-gnueabihf
+              ;;
+            i686-*)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq gcc-i686-linux-gnu
+              ;;
+            riscv64*)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq gcc-riscv64-linux-gnu
+              ;;
+          esac
+
+      - name: Build release
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            x86_64-* | aarch64-*)
+              cargo build --release --target "${{ matrix.target }}"
+              ;;
+            armv7-*)
+              CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+                cargo build --release --target "${{ matrix.target }}"
+              ;;
+            i686-*)
+              CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=i686-linux-gnu-gcc \
+                cargo build --release --target "${{ matrix.target }}"
+              ;;
+            riscv64*)
+              CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc \
+                cargo build --release --target "${{ matrix.target }}"
+              ;;
+          esac
+
+      - name: Package binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/spm" "dist/spm-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/spmd" "dist/spmd-${{ matrix.arch }}"
+          cp LICENSE LICENSING.md COMMERCIAL_SUPPORT.md FUNDING.md dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: spm-${{ matrix.arch }}
+          path: dist/
+
+  release:
+    name: Create Release
+    needs: build
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-tmp
+
+      - name: Organise binaries
+        shell: bash
+        run: |
+          mkdir -p release
+          for dir in dist-tmp/spm-*; do
+            [ -d "$dir" ] || continue
+            arch="$(basename "$dir" | sed 's/^spm-//')"
+            [ -f "$dir/spm-${arch}" ] && cp "$dir/spm-${arch}" "release/"
+            [ -f "$dir/spmd-${arch}" ] && cp "$dir/spmd-${arch}" "release/"
+          done
+          cp install.sh release/
+          cp LICENSE LICENSING.md COMMERCIAL_SUPPORT.md FUNDING.md release/
+
+      - name: Install Rust for source packaging
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Package source and dependency licenses
+        shell: bash
+        run: |
+          mkdir -p source/spm-source
+          git archive HEAD | tar -xf - -C source/spm-source
+          (
+            cd source/spm-source
+            mkdir -p .cargo
+            cargo vendor --locked vendor > .cargo/config.toml
+            printf '%s\n' \
+              'This archive contains SPM source, build configuration, Cargo.lock,' \
+              'and vendored Cargo dependencies with their license notices.' \
+              'Install a compatible Rust toolchain and the native build tools' \
+              'required by the chosen target, then run:' \
+              'cargo build --locked --offline --release' \
+              'See .github/workflows/release.yml for target-specific build commands.' \
+              > BUILD_SOURCE.txt
+          )
+          tar -czf "release/spm-source-${GITHUB_REF_NAME}.tar.gz" -C source spm-source
+
+      - name: Generate checksums
+        shell: bash
+        working-directory: release
+        run: sha256sum spm-* spmd-* install.sh LICENSE LICENSING.md COMMERCIAL_SUPPORT.md FUNDING.md > checksums.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
+          prerelease: false
