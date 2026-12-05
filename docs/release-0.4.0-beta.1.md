@@ -3,8 +3,8 @@
 **Your System. Your Packages. Your Freedom.**
 
 This is a prerelease for evaluation, not a declaration of universal package or
-desktop compatibility. The five binaries report the core version `0.4.0`; the
-distribution tag is `v0.4.0-beta.1`.
+desktop compatibility. The package core version and CLI version are `0.4.0`;
+the distribution tag is `v0.4.0-beta.1`. Workers expose their own protocol checks.
 
 Read the illustrated installation and sharing guides:
 [English](package-installation-flow.md) · [العربية](package-installation-flow.ar.md).
