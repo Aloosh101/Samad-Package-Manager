@@ -1,426 +1,238 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
-# ═══════════════════════════════════════════════════════════════════
-# install.sh — SPM binary installer
-#   curl -fsSL https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/install.sh | sudo bash
-#
-# Options:
-#   --user          Install to ~/.local/bin
-#   --version TAG   Install specific version (default: latest)
-#   --help          Show help
-# ═══════════════════════════════════════════════════════════════════
-
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 astech team
-
-# ── ANSI (use $'...' so these contain actual ESC bytes, not literal \033) ──
-BOLD=$'\033[1m'
-RED=$'\033[31m'
-GREEN=$'\033[32m'
-YELLOW=$'\033[33m'
-CYAN=$'\033[36m'
-BLUE=$'\033[34m'
-MAGENTA=$'\033[35m'
-DIM=$'\033[2m'
-NC=$'\033[0m'
-
-# All helpers write to stderr so command substitution never captures them.
-info()  { printf "${DIM}  • %s${NC}\n" "$*" >&2; }
-ok()    { printf "  ${GREEN}✔${NC} %s\n" "$*" >&2; }
-warn()  { printf "  ${YELLOW}⚠${NC} %s\n" "$*" >&2; }
-err()   { printf "  ${RED}✘${NC} %s\n" "$*" >&2; }
-detail(){ printf "${DIM}    %s${NC}\n" "$*" >&2; }
-
-block() {
-  local title="$1"; shift
-  printf "${BLUE}┌─ ${title}${NC}\n" >&2
-  for line in "$@"; do
-    printf "${BLUE}│${NC}  ${line}\n" >&2
-  done
-  printf "${BLUE}└─${NC}\n" >&2
+# Install one verified, matching SPM bundle. No package/repository initialization.
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+VERSION=v0.4.0-beta.1
+DESTDIR=
+FROM_DIR=
+START=yes
+WORK=
+BACKUP=
+MUTATING=no
+WAS_ACTIVE=no
+WAS_SOCKET=no
+UNIT=/etc/systemd/system/spmd.service
+NAMES=(spm spmd spm-sandbox-worker spm-runtime-worker spm-script-worker)
+die() { printf 'SPM installer: %s\n' "$*" >&2; if [[ "$MUTATING" == yes ]]; then rollback; fi; exit 1; }
+usage() {
+  cat <<'HELP'
+SPM — Your System. Your Packages. Your Freedom.
+Usage: install.sh [--version TAG] [--from-dir ASSETS] [--no-start]
+       install.sh --destdir ABSOLUTE_DIRECTORY --from-dir ASSETS
+System installation requires root and systemd unless --no-start is selected.
+--destdir stages files only: no host services, relabeling, or binary execution.
+--from-dir uses a release asset directory containing checksums.txt and five binaries.
+SELinux uses the existing system policy; no policy or enforcement changes are made.
+HELP
 }
-
-step() {
-  printf "\n${MAGENTA}┃ Step ${1}/6 ┃${NC} ${BOLD}${2}${NC}\n" >&2
-  printf "${MAGENTA}┃${NC}\n" >&2
-}
-
-# ── Parse arguments ──
-USER_MODE=""
-VERSION="latest"
-for arg in "$@"; do
-  case "$arg" in
-    --help|-h)
-      sed -n '5,11p' "$0" | sed 's/^# \?//'
-      exit 0 ;;
-    --user)    USER_MODE="user" ;;
-    --version=*) VERSION="${arg#*=}" ;;
+while (($#)); do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --version|--from-dir|--destdir)
+      (($# >= 2)) || die "Missing value for $1"
+      case "$1" in --version) VERSION=$2 ;; --from-dir) FROM_DIR=$2 ;; --destdir) DESTDIR=$2; START=no ;; esac
+      shift 2 ;;
+    --version=*) VERSION=${1#*=}; shift ;;
+    --no-start) START=no; shift ;;
+    --user) die "This installer installs a matching system daemon/worker bundle; --user is unsupported. Application scope is a separate choice." ;;
+    *) die "Unknown option: $1" ;;
   esac
 done
-
-trap 'kill "${SPMD_PID:-}" 2>/dev/null; rm -f /tmp/spm-* /tmp/spmd-* /tmp/checksums.txt 2>/dev/null; printf "\n" >&2' EXIT
-
-# ── Detect architecture ──
-detect_arch() {
-  local arch; arch="$(uname -m)"
-  case "$arch" in
-    x86_64|amd64)  echo "x86_64-linux-gnu" ;;
-    aarch64|arm64) echo "aarch64-linux-gnu" ;;
-    armv7l|armv7)  echo "armv7-linux-gnueabihf" ;;
-    i686|i386)     echo "i686-linux-gnu" ;;
-    riscv64)       echo "riscv64-linux-gnu" ;;
-    *) err "unsupported architecture: ${arch}"; exit 1 ;;
-  esac
-}
-
-# ── Detect distro family ──
-detect_distro() {
-  local id like
-  if [ -f /etc/os-release ]; then
-    id=$(source /etc/os-release && echo "${ID}")
-    like=$(source /etc/os-release && echo "${ID_LIKE}")
-  fi
-  case "${id}-${like}" in
-    *debian*|*ubuntu*|*mint*)      echo "debian" ;;
-    *fedora*|*rhel*|*centos*|*)    echo "fedora" ;;
-    *opensuse*|*suse*)             echo "suse" ;;
-    *arch*)                        echo "arch" ;;
-    *)                             echo "other" ;;
-  esac
-}
-
-# ── Welcome banner ──
-printf "\n${MAGENTA}"
-printf "  ┌────────────────────────────┐\n"
-printf "  │  ${BOLD}SPM — Samad Package Mgr${NC}${MAGENTA}   │\n"
-printf "  │  Installer v${VERSION#v}${MAGENTA}            │\n"
-printf "  │  ${NC}${DIM}github.com/Aloosh101/...${NC}${MAGENTA}   │\n"
-printf "  └────────────────────────────┘${NC}\n" >&2
-
-if [ -z "$USER_MODE" ]; then
-  block "System-wide install" \
-    "spm + spmd  →  /usr/local/bin" \
-    "Use ${BOLD}--user${NC} for ~/.local/bin"
-else
-  block "User install" \
-    "spm  →  ${HOME}/.local/bin" \
-    "spmd →  /usr/local/bin  (needs sudo)"
-fi
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 1 — Environment
-# ═══════════════════════════════════════════════════════════════════
-step 1 "Environment"
-
-if [ -z "$USER_MODE" ]; then
-  if [ "$(id -u)" -ne 0 ]; then
-    err "root required for system-wide install"
-    err "re-run: ${BOLD}sudo bash install.sh${NC}"
-    err "or:    ${BOLD}bash install.sh --user${NC}"
-    exit 1
-  fi
-  ok "root"
-else
-  ok "user: $(whoami)"
-fi
-
-if command -v curl &>/dev/null; then
-  ok "curl"
-elif command -v wget &>/dev/null; then
-  ok "wget"
-else
-  err "need curl or wget"
-  exit 1
-fi
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 2 — System
-# ═══════════════════════════════════════════════════════════════════
-step 2 "System"
-
-ARCH="$(detect_arch)"
-ok "architecture: ${BOLD}${ARCH}${NC}"
-
-DISTRO_FAMILY="$(detect_distro)"
-DISTRO="$( (source /etc/os-release 2>/dev/null && echo "${ID}") || echo "linux")"
-KERNEL="$(uname -sr)"
-info "distro: ${DISTRO}  ·  kernel: ${KERNEL}"
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 3 — Download
-# ═══════════════════════════════════════════════════════════════════
-step 3 "Download"
-
-GH="https://github.com/Aloosh101/Samad-Package-Manager/releases"
-if [ "$VERSION" = "latest" ]; then
-  BASE="${GH}/latest/download"
-else
-  BASE="${GH}/download/${VERSION}"
-fi
-
-download() {
-  local name="$1" label="$2"
-  local dest="/tmp/${name}"
-  local url="${BASE}/${name}"
-
-  info "Downloading ${BOLD}${label}${NC} ..."
-  detail "${url}"
-
-  if command -v curl &>/dev/null; then
-    curl -fL --progress-bar "$url" -o "$dest"
-  else
-    wget -q --show-progress "$url" -O "$dest"
-  fi
-
-  if [ ! -s "$dest" ]; then
-    err "download failed: ${label} (${name})"
-    exit 1
-  fi
-
-  local file_size
-  file_size=$(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest" 2>/dev/null || echo 0)
-  if [ "$file_size" -gt 0 ]; then
-    local size_display
-    size_display=$(echo "$file_size" | awk '{printf "%.1f MB", $1/1048576}')
-    ok "${label}  ${DIM}(${size_display})${NC}"
-  else
-    ok "${label}"
-  fi
-
-  chmod +x "$dest"
-  printf "%s" "$dest"
-}
-
-verify_checksum() {
-  local bin_path="$1" bin_name="$2"
-  if ! command -v sha256sum &>/dev/null; then
-    detail "sha256sum not available — skipping"
-    return
-  fi
-  local checksums_url="${BASE}/checksums.txt"
-  local expected
-  if curl -fsSL "$checksums_url" -o /tmp/checksums.txt 2>/dev/null; then
-    expected=$(awk -v name="  ${bin_name}$" '$0 ~ name {print $1}' /tmp/checksums.txt)
-    if [ -n "$expected" ]; then
-      local actual
-      actual=$(sha256sum "$bin_path" | awk '{print $1}')
-      if [ "$expected" != "$actual" ]; then
-        err "checksum mismatch for ${bin_name}"
-        detail "expected: ${expected}"
-        detail "actual:   ${actual}"
-        exit 1
-      fi
-      ok "${bin_name} checksum verified"
-    else
-      detail "no checksum entry for ${bin_name}"
-    fi
-  else
-    detail "could not fetch checksums"
-  fi
-  rm -f /tmp/checksums.txt
-}
-
-DL_SPM=$(download "spm-${ARCH}" "spm (CLI)")
-verify_checksum "$DL_SPM" "spm-${ARCH}"
-
-DL_SPMD=$(download "spmd-${ARCH}" "spmd (daemon)")
-verify_checksum "$DL_SPMD" "spmd-${ARCH}"
-DL_WORKER=$(download "spm-sandbox-worker-${ARCH}" "sandbox worker")
-verify_checksum "$DL_WORKER" "spm-sandbox-worker-${ARCH}"
-DL_RUNTIME=$(download "spm-runtime-worker-${ARCH}" "runtime worker")
-verify_checksum "$DL_RUNTIME" "spm-runtime-worker-${ARCH}"
-DL_SCRIPT=$(download "spm-script-worker-${ARCH}" "script compatibility worker")
-verify_checksum "$DL_SCRIPT" "spm-script-worker-${ARCH}"
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 4 — Install
-# ═══════════════════════════════════════════════════════════════════
-step 4 "Install"
-
-if [ -z "$USER_MODE" ]; then
-  BINDIR="/usr/local/bin"
-  SUDO=""
-else
-  BINDIR="${HOME}/.local/bin"
-  SUDO="sudo"
-fi
-
-install_bin() {
-  local src="$1" name="$2" dest="$3" sudo_cmd="$4"
-  if [ -f "${dest}/${name}" ]; then
-    local old_ver
-    old_ver=$("${dest}/${name}" --version 2>/dev/null || echo "unknown")
-    detail "replacing: ${dest}/${name} (${old_ver})"
-  fi
-  ${sudo_cmd} mkdir -p "$dest"
-  ${sudo_cmd} cp -f "$src" "${dest}/${name}"
-  ${sudo_cmd} chmod 755 "${dest}/${name}"
-  ok "${BOLD}${name}${NC}  →  ${CYAN}${dest}/${name}${NC}"
-}
-
-install_bin "$DL_SPM"  "spm"  "$BINDIR" "$SUDO"
-install_bin "$DL_SPMD" "spmd" "/usr/local/bin" "$SUDO"
-install_bin "$DL_WORKER" "spm-sandbox-worker" "/usr/local/bin" "$SUDO"
-install_bin "$DL_RUNTIME" "spm-runtime-worker" "/usr/local/bin" "$SUDO"
-install_bin "$DL_SCRIPT" "spm-script-worker" "/usr/local/bin" "$SUDO"
-
-# Symlink for sudo PATH (root mode)
-if [ -z "$USER_MODE" ] && [ ! -L /usr/bin/spm ]; then
-  ln -sf /usr/local/bin/spm /usr/bin/spm 2>/dev/null \
-    && detail "symlink: /usr/bin/spm → /usr/local/bin/spm" \
-    || true
-fi
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 5 — Daemon
-# ═══════════════════════════════════════════════════════════════════
-step 5 "Daemon"
-
-# Start spmd temporarily for init and repo setup
-SPMD_PID=""
-start_spmd() {
-  if [ -S /run/spm.sock ] && spm ps &>/dev/null; then
-    detail "spmd already running"
-    return
-  fi
-  detail "Starting spmd temporarily..."
-  spmd &>/dev/null &
-  SPMD_PID=$!
-  # Wait up to 5 seconds for socket
-  for i in $(seq 1 50); do
-    if [ -S /run/spm.sock ]; then
-      detail "spmd ready (pid ${SPMD_PID})"
-      return
-    fi
-    sleep 0.1
-  done
-  warn "spmd did not start in time — init and repo setup will be skipped"
-}
-
-stop_spmd() {
-  if [ -n "$SPMD_PID" ]; then
-    kill "$SPMD_PID" 2>/dev/null || true
-    wait "$SPMD_PID" 2>/dev/null || true
-    rm -f /run/spm.sock 2>/dev/null || true
-  fi
-}
-
-start_spmd
-
-VER="v${VERSION#v}"
-if command -v spm &>/dev/null; then
-  VER=$(spm --version 2>/dev/null || echo "$VER")
-fi
-
-# ═══════════════════════════════════════════════════════════════════
-# Step 6 — Initialise
-# ═══════════════════════════════════════════════════════════════════
-step 6 "Initialise"
-
-if [ -n "$SPMD_PID" ] || [ -S /run/spm.sock ]; then
-  if ${SUDO} spm init &>/dev/null; then
-    ok "spm init"
-  else
-    warn "spm init failed — run manually"
-  fi
-else
-  detail "spmd not available — run ${BOLD}spm init${NC} manually"
-fi
-
-# ── Repository setup ──
-setup_repos() {
-  printf "\n${BLUE}┌─ Repository setup${NC}\n" >&2
-  printf "${BLUE}│${NC}\n" >&2
-
-  if [ -z "$SPMD_PID" ] && [ ! -S /run/spm.sock ]; then
-    printf "${BLUE}│${NC}  ${DIM}(spmd not running — skipping repo setup)${NC}\n" >&2
-    printf "${BLUE}└─${NC}\n" >&2
-    return
-  fi
-
-  # 1. Standard open-source repos (Ubuntu + Fedora always)
-  printf "${BLUE}│${NC}  Adding ${BOLD}Ubuntu${NC} (deb) repository...\n" >&2
-  ${SUDO} spm repo add ubuntu --source deb \
-    --mirror https://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
-    && ok "Ubuntu repo added (deb)" \
-    || detail "Ubuntu repo skipped"
-
-  printf "${BLUE}│${NC}  Adding ${BOLD}Fedora${NC} (rpm) repository...\n" >&2
-  ${SUDO} spm repo add fedora --source rpm \
-    --mirror https://mirrors.kernel.org/fedora >/dev/null 2>&1 \
-    && ok "Fedora repo added (rpm)" \
-    || detail "Fedora repo skipped"
-
-  printf "${BLUE}│${NC}\n" >&2
-
-  # 2. Ask about closed-source
-  printf "${BLUE}│${NC}  ${BOLD}Add closed-source repositories?${NC}\n" >&2
-  printf "${BLUE}│${NC}  ${DIM}(Ubuntu multiverse/restricted + RPM Fusion non-free)${NC}\n" >&2
-  printf "${BLUE}│${NC}  ${DIM}[y/N]${NC} " >&2
-  read -r yn </dev/tty || yn="n"
-  case "${yn:-n}" in
-    y|Y|yes|YES)
-      ${SUDO} spm repo add ubuntu-nonfree --source deb \
-        --mirror https://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
-        && ok "Ubuntu non-free added" \
-        || detail "Ubuntu non-free skipped"
-      ${SUDO} spm repo add rpmfusion-nonfree --source rpm \
-        --mirror https://download1.rpmfusion.org/nonfree/fedora >/dev/null 2>&1 \
-        && ok "RPM Fusion non-free added" \
-        || detail "RPM Fusion skipped"
-      printf "${BLUE}│${NC}\n" >&2
-      ;;
-  esac
-
-  # Channels, not package-format stereotypes, define release policies.
-  detail "Inspect configured channels with: spm repo list"
-  detail "Set priorities with: sudo spm repo priority NAME NUMBER (lower wins)"
-  detail "Select and save an application channel with: sudo spm install APP --repo NAME"
-
-  printf "${BLUE}└─${NC}\n" >&2
-}
-
-setup_repos
-
-# ── Decide: keep daemon or install service ──
-printf "\n${BLUE}┌─ Daemon setup${NC}\n" >&2
-printf "${BLUE}│${NC}\n" >&2
-printf "${BLUE}│${NC}  ${BOLD}Install spmd as a systemd service?${NC}\n" >&2
-printf "${BLUE}│${NC}  ${DIM}(required for all spm commands)${NC}\n" >&2
-printf "${BLUE}│${NC}  ${DIM}[Y/n]${NC} " >&2
-read -r service </dev/tty || service="y"
-case "${service:-y}" in
-  n|N|no|NO)
-    printf "${BLUE}│${NC}\n" >&2
-    detail "spmd temp process will be killed"
-    detail "start spmd manually: ${BOLD}sudo spmd &${NC}"
-    stop_spmd
-    ;;
-  *)
-    if [ -d /run/systemd/system ]; then
-      ${SUDO} spm init --install-daemon >/dev/null 2>&1 \
-        && ok "spmd systemd service installed" \
-        || warn "systemd install failed — start spmd manually"
-      # Temp spmd no longer needed
-      stop_spmd
-    else
-      detail "systemd not found — keeping spmd in background"
-      detail "start spmd on boot: ${BOLD}sudo spmd &${NC}"
-    fi
-    ;;
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || die "Use an explicit release tag, for example v0.4.0-beta.1"
+[[ $(uname -s) == Linux ]] || die "Linux is required"
+case $(uname -m) in
+ x86_64|amd64) ARCH=x86_64-linux-gnu ;;
+ aarch64|arm64) ARCH=aarch64-linux-gnu ;;
+ armv7l|armv7) ARCH=armv7-linux-gnueabihf ;;
+ i686|i386) ARCH=i686-linux-gnu ;;
+ riscv64) ARCH=riscv64-linux-gnu ;;
+ *) die "Unsupported architecture" ;;
 esac
-printf "${BLUE}└─${NC}\n" >&2
-
-# ── Summary ──
-printf "\n${GREEN}"
-printf "  ┌────────────────────────────┐\n"
-printf "  │  ${BOLD}SPM ${VER} installed${NC}${GREEN}        │\n"
-printf "  └────────────────────────────┘${NC}\n" >&2
-printf "\n" >&2
-block "Next steps" \
-  "${CYAN}spm update${NC}" \
-  "${CYAN}spm search <package>${NC}" \
-  "${CYAN}spm install <package>${NC}"
-printf "\n${DIM}  Need help?  spm --help${NC}\n" >&2
-printf "\n" >&2
+for tool in sha256sum mktemp install stat mv cp awk; do command -v "$tool" >/dev/null || die "Required tool missing: $tool"; done
+# Reject symlink ancestry and mutable directories for privileged destinations.
+trusted_directory() {
+  local path=$1 part current= mode owner
+  [[ "$path" == /* && "$path" != *'/../'* && "$path" != */.. ]] || die "Unsafe directory: $path"
+  IFS=/ read -r -a components <<< "$path"
+  for part in "${components[@]}"; do
+    [[ -n "$part" ]] || continue
+    [[ "$part" != . && "$part" != .. ]] || die "Unsafe directory component"
+    current+=/$part
+    [[ ! -L "$current" ]] || die "Refusing symlink directory: $current"
+    [[ -d "$current" ]] || mkdir -m 0755 "$current"
+    if [[ -z "$DESTDIR" ]]; then
+      owner=$(stat -c %u "$current"); mode=$(stat -c %a "$current")
+      [[ "$owner" == 0 ]] && (( (8#$mode & 0022) == 0 )) || die "Untrusted root destination: $current"
+    fi
+  done
+}
+APPARMOR=Disabled
+if [[ -z "$DESTDIR" && -r /sys/module/apparmor/parameters/enabled ]]; then
+  read -r apparmor_enabled < /sys/module/apparmor/parameters/enabled || die "Cannot read AppArmor state"
+  case "$apparmor_enabled" in Y|Y[[:space:]]*) APPARMOR=Enabled ;; N|N[[:space:]]*) ;; *) die "Unknown AppArmor state" ;; esac
+fi
+SELINUX=Disabled
+if [[ -z "$DESTDIR" ]]; then
+  [[ $(id -u) == 0 ]] || die "Run system installation as root"
+  [[ "$START" == no || -d /run/systemd/system ]] || die "No running systemd; use --no-start for a manual daemon installation"
+  if [[ -e /sys/fs/selinux/enforce ]]; then
+    command -v getenforce >/dev/null || die "SELinux is active but getenforce is missing"
+    SELINUX=$(getenforce)
+    [[ "$SELINUX" == Enforcing || "$SELINUX" == Permissive ]] || die "Cannot establish SELinux enforcement state"
+    command -v restorecon >/dev/null || die "SELinux requires restorecon; install the system policy utilities first"
+    command -v matchpathcon >/dev/null || die "SELinux requires matchpathcon; install the system policy utilities first"
+  elif command -v getenforce >/dev/null; then
+    SELINUX=$(getenforce) || die "Cannot read SELinux state"
+    [[ "$SELINUX" == Disabled ]] || die "SELinux is active but selinuxfs is unavailable; refuse ambiguous labeling"
+  fi
+  command -v flock >/dev/null || die "flock is required for safe installer serialization"
+  trusted_directory /run
+  [[ ! -L /run/spm-installer.lock ]] || die "Refusing symlink installer lock"
+  exec 9>/run/spm-installer.lock
+  flock -n 9 || die "Another SPM installation is in progress"
+  trusted_directory /usr/local/bin
+  trusted_directory /etc/systemd/system
+  trusted_directory /var/backups/spm
+else
+  [[ $(id -u) != 0 ]] || die "Run staging as an ordinary user; do not stage into user-controlled paths as root"
+  [[ "$DESTDIR" == /* && "$DESTDIR" != / ]] || die "--destdir requires an absolute staging directory other than /"
+  [[ -n "$FROM_DIR" ]] || die "Staging requires --from-dir"
+  trusted_directory "$DESTDIR/usr/local/bin"
+  trusted_directory "$DESTDIR/etc/systemd/system"
+fi
+WORK=$(mktemp -d "/tmp/spm-install.XXXXXXXX")
+cleanup() { [[ -z "$WORK" ]] || rm -rf -- "$WORK"; }
+relabel() {
+  [[ "$SELINUX" == Disabled ]] && return 0
+  restorecon -- "$1" || return 1
+  matchpathcon -V -- "$1" || return 1
+}
+rollback() {
+  local status=$? name target
+  trap - ERR INT TERM
+  if [[ "$MUTATING" == yes && -n "$BACKUP" ]]; then
+    printf 'SPM installation failed; restoring prior binaries/unit from %s\n' "$BACKUP" >&2
+    if [[ -z "$DESTDIR" && -d /run/systemd/system ]]; then systemctl stop spmd.service || true; fi
+    for name in "${NAMES[@]}"; do
+      target="$DESTDIR/usr/local/bin/$name"
+      if [[ -e "$BACKUP/$name" ]]; then
+        cp -p -- "$BACKUP/$name" "$target.spm-restore" && mv -fT -- "$target.spm-restore" "$target" && relabel "$target" || printf 'Manual recovery required: %s\n' "$target" >&2
+      else rm -f -- "$target"; fi
+    done
+    if [[ -e "$BACKUP/spmd.service" ]]; then
+      cp -p -- "$BACKUP/spmd.service" "$DESTDIR$UNIT" && relabel "$DESTDIR$UNIT" || true
+    elif [[ -e "$BACKUP/new-unit" ]]; then rm -f -- "$DESTDIR$UNIT"; fi
+    if [[ -z "$DESTDIR" && -d /run/systemd/system ]]; then
+      systemctl daemon-reload || true
+      [[ "$WAS_ACTIVE" == no ]] || systemctl start spmd.service || true
+      [[ "$WAS_SOCKET" == no ]] || systemctl start spmd.socket || true
+    fi
+  fi
+  printf 'Installation did not complete. SELinux: %s; AppArmor: %s. Host security policy was not changed. Inspect journalctl -u spmd.service and relevant AVC/AppArmor DENIED records.\n' "$SELINUX" "$APPARMOR" >&2
+  exit "$((status == 0 ? 1 : status))"
+}
+trap cleanup EXIT
+trap rollback ERR INT TERM
+fetch() {
+  local name=$1 limit=268435456
+  [[ "$name" != checksums.txt ]] || limit=1048576
+  if [[ -n "$FROM_DIR" ]]; then
+    [[ -f "$FROM_DIR/$name" && ! -L "$FROM_DIR/$name" ]] || die "Missing regular release asset: $name"
+    (( $(stat -c %s "$FROM_DIR/$name") <= limit )) || die "Release asset exceeds size limit: $name"
+    cp -- "$FROM_DIR/$name" "$WORK/$name"
+  else
+    command -v curl >/dev/null || die "curl is required for downloads"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 2 --max-filesize "$limit" --output "$WORK/$name" \
+      "https://github.com/Aloosh101/Samad-Package-Manager/releases/download/$VERSION/$name"
+  fi
+}
+fetch checksums.txt
+for name in "${NAMES[@]}"; do
+  asset="$name-$ARCH"
+  fetch "$asset"
+  expected=$(awk -v name="$asset" '$2 == name {print $1}' "$WORK/checksums.txt")
+  [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || die "Missing, duplicate or malformed checksum: $asset"
+  actual=$(sha256sum "$WORK/$asset"); actual=${actual%% *}
+  [[ "$actual" == "$expected" ]] || die "Checksum mismatch: $asset"
+  chmod 0755 "$WORK/$asset"
+done
+if [[ -z "$DESTDIR" ]]; then
+  core=${VERSION#v}; core=${core%%-*}
+  [[ $("$WORK/spm-$ARCH" --version) == "spm $core" ]] || die "Release core version mismatch"
+  [[ $("$WORK/spm-sandbox-worker-$ARCH" --protocol-version) == 'spm-sandbox-worker environment-v2' ]] || die "Incompatible sandbox protocol"
+  [[ $("$WORK/spm-script-worker-$ARCH" --protocol-version) == 'spm-script-worker private-debian-v1' ]] || die "Incompatible script protocol"
+  BACKUP=$(mktemp -d /var/backups/spm/install-XXXXXXXX)
+else BACKUP="$WORK/backup"; mkdir "$BACKUP"; fi
+for name in "${NAMES[@]}"; do
+  target="$DESTDIR/usr/local/bin/$name"
+  [[ ! -e "$target.spm-new" && ! -L "$target.spm-new" && ! -e "$target.spm-restore" && ! -L "$target.spm-restore" ]] || die "Unresolved staged installer file: $target"
+  [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || die "Refusing non-regular executable destination: $target"
+  if [[ -e "$target" ]]; then
+    if [[ -z "$DESTDIR" ]]; then
+      owner=$(stat -c %u "$target"); mode=$(stat -c %a "$target")
+      [[ "$owner" == 0 ]] && (( (8#$mode & 0022) == 0 )) || die "Existing binary is not trusted root-owned data: $target"
+    fi
+    cp -p -- "$target" "$BACKUP/$name"
+  fi
+done
+[[ ! -L "$DESTDIR$UNIT" ]] || die "Refusing symlink unit file"
+# Preserve administrator units. Do not silently overwrite their hardening choices.
+if [[ -e "$DESTDIR$UNIT" ]]; then cp -p -- "$DESTDIR$UNIT" "$BACKUP/spmd.service"; else touch "$BACKUP/new-unit"; fi
+if [[ -z "$DESTDIR" && -d /run/systemd/system ]]; then
+  if systemctl is-active --quiet spmd.service; then WAS_ACTIVE=yes; fi
+  if systemctl is-active --quiet spmd.socket; then WAS_SOCKET=yes; fi
+  if [[ -S /run/spm.sock && "$WAS_ACTIVE" == no ]]; then die "A daemon outside spmd.service owns the socket; stop it before updating the bundle"; fi
+  MUTATING=yes
+  if [[ "$WAS_SOCKET" == yes ]]; then systemctl stop spmd.socket; fi
+  if [[ "$WAS_ACTIVE" == yes ]]; then systemctl stop spmd.service; fi
+fi
+MUTATING=yes
+for name in "${NAMES[@]}"; do
+  target="$DESTDIR/usr/local/bin/$name"
+  install -m 0755 -- "$WORK/$name-$ARCH" "$target.spm-new"
+  mv -fT -- "$target.spm-new" "$target"
+  relabel "$target"
+done
+if [[ -e "$BACKUP/new-unit" ]]; then
+  cat > "$DESTDIR$UNIT" <<'SERVICE'
+[Unit]
+Description=SPM package-management daemon
+After=network.target local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/spmd
+Restart=on-failure
+RestartSec=5
+ProtectSystem=false
+Delegate=cpu memory pids
+DelegateSubgroup=daemon
+[Install]
+WantedBy=multi-user.target
+SERVICE
+  chmod 0644 "$DESTDIR$UNIT"
+fi
+relabel "$DESTDIR$UNIT"
+if [[ -z "$DESTDIR" && -d /run/systemd/system ]]; then
+  systemctl daemon-reload
+  if [[ "$WAS_SOCKET" == yes && "$START" == yes ]]; then systemctl start spmd.socket; fi
+  if [[ "$START" == yes ]]; then
+    systemctl start spmd.service
+    systemctl is-active --quiet spmd.service
+    daemon_pid=$(systemctl show --property MainPID --value spmd.service)
+    [[ "$daemon_pid" =~ ^[1-9][0-9]*$ && /proc/$daemon_pid/exe -ef /usr/local/bin/spmd ]] || die "The active service does not run the installed spmd"
+    for ((attempt=0; attempt<50; attempt++)); do [[ ! -S /run/spm.sock ]] || break; sleep 0.1; done
+    [[ -S /run/spm.sock ]] || false
+    relabel /run/spm.sock
+    /usr/local/bin/spm ps
+    if [[ "$APPARMOR" == Enabled && -r /proc/$daemon_pid/attr/apparmor/current ]]; then
+      IFS= read -r apparmor_profile < "/proc/$daemon_pid/attr/apparmor/current" || die "Cannot inspect active AppArmor profile"
+      printf 'Daemon AppArmor context: %s\n' "$apparmor_profile"
+    fi
+  fi
+fi
+MUTATING=no
+printf 'SPM %s bundle installed. SELinux: %s; AppArmor: %s.\n' "$VERSION" "$SELINUX" "$APPARMOR"
+if [[ -n "$DESTDIR" ]]; then printf 'Staged only under %s; nothing activated.\n' "$DESTDIR"; else printf 'Backup: %s\nEnable boot startup explicitly with: systemctl enable spmd.service\n' "$BACKUP"; fi

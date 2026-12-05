@@ -1813,10 +1813,7 @@ async fn handle_self_update(req: &DaemonRequest) -> HandlerResult {
             .build()
             .map_err(|e| SpmError::other(format!("HTTP client error: {e}")))?;
 
-        let url = match specific_version {
-            Some(ref v) => format!("https://api.github.com/repos/anomalyco/Samad-Package-Manager/releases/tags/v{v}"),
-            None => "https://api.github.com/repos/anomalyco/Samad-Package-Manager/releases/latest".to_string(),
-        };
+        let url = self_update::release_api_url(specific_version.as_deref())?;
 
         let resp = client.get(&url)
             .send()

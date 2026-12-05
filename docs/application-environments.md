@@ -13,7 +13,7 @@ Private lifecycle execution and independent local/host exceptions are described
 in [script-compatibility.md](script-compatibility.md). Initial general lifecycle
 support is limited to fresh DEB environments; unknown helpers can still fail.
 
-The application-environment path separates dependency compatibility from security permissions. The CLI is English. This is an experimental local 0.4.0 implementation; validating the working tree does not update an installed daemon or worker. Worker-backed launch requires a trusted root-owned worker with the matching environment protocol.
+The application-environment path separates dependency compatibility from security permissions. The CLI is English. This is the experimental 0.4.0 beta implementation; validating a checkout does not update an installed daemon or worker. Worker-backed launch requires a trusted root-owned worker with the matching environment protocol.
 
 ## Managed roots and runtime requirements
 

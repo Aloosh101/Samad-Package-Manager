@@ -1,123 +1,149 @@
-# Installation
+# Installing SPM 0.4.0 beta
 
 **Your System. Your Packages. Your Freedom.**
 
-The current checkout is local version **0.4.0**, intentionally renamed after the
-earlier local 0.4.5 build. This local installation does not publish GitHub assets;
-remote `latest` and self-update may refer to a different build. Use all five
-matching binaries from this checkout. See the [local release record](local-release-0.4.0.md).
+The public beta is `v0.4.0-beta.1`; the CLI reports core version `0.4.0`.
+Install all five matching binaries. This release supplies Linux x86_64 GNU
+binaries referencing GLIBC interfaces through 2.39; other architectures are not
+published or verified by this beta. Building for an architecture is separate
+from proving runtime/sandbox support on it.
 
-The repository's GPL publication retires the previous binary releases. Until a
-new binary release is published, use [Build from Source](#build-from-source).
-The binary-download and self-update instructions below apply when release assets
-are available.
+## Reviewed installer
 
-## Quick Install (via script)
+Download `install.sh` and `checksums.txt` from the
+[versioned release](https://github.com/Aloosh101/Samad-Package-Manager/releases/tag/v0.4.0-beta.1),
+review the script, then verify its digest against the release manifest:
 
 ```bash
-curl -fsSL https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/install.sh | sudo bash
+sha256sum install.sh
+# Compare with the install.sh entry in the release's checksums.txt.
+sudo bash install.sh --version v0.4.0-beta.1
 ```
 
-This auto-detects your architecture and OS, downloads the correct binary for `spm` (CLI), `spmd` (daemon), `spm-sandbox-worker`, `spm-runtime-worker`, and `spm-script-worker`, and installs them to `/usr/local/bin/`.
+The installer downloads the five binaries over HTTPS, requires an exact checksum
+entry for each, and verifies the CLI core version and worker protocols. Checksums
+protect against corrupt or mismatched downloads; a manifest hosted alongside the
+assets is not an independent publisher signature.
 
-### Options
+It installs root-owned executables in `/usr/local/bin`, keeps a backup under
+`/var/backups/spm`, preserves an existing administrator service unit, and starts
+`spmd.service` when systemd is running. Startup must use the installed daemon and
+respond to `spm ps`. Failure after replacement attempts restoration of the prior
+bundle and service state and reports incomplete installation. Backups remain for
+manual recovery. It does not claim to roll back package/database migrations or
+external administrator service side effects.
+
+It does not add repositories, initialize applications, install applications,
+enable boot startup, edit shell profiles or create `/usr/bin/spm` links.
+To enable startup explicitly after successful installation:
 
 ```bash
-# System-wide install to /usr/local/bin (default)
-curl -fsSL https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/install.sh | sudo bash
-
-# User install (~/.local/bin)
-curl -fsSL https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/install.sh | bash -s -- --user
+sudo systemctl enable spmd.service
 ```
 
-## Manual Install
+`--no-start` installs files without starting the daemon; on an existing active
+installation it stops the managed service before replacing binaries and leaves
+it stopped. A manually launched daemon must be stopped before replacement.
+`--user` is explicitly unsupported by this system-bundle installer. Installing
+SPM and choosing the scope of an application installation are different operations.
+The new personal-scope application planner itself remains incomplete.
 
-Download the binaries for your architecture from the [releases page](https://github.com/Aloosh101/Samad-Package-Manager/releases):
+For offline use, place `checksums.txt` and all five architecture-suffixed binaries
+in a trusted directory and run:
 
 ```bash
-# Example: x86_64 Linux; install a complete matching bundle
-for binary in spm spmd spm-sandbox-worker spm-runtime-worker spm-script-worker; do
-  wget "https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/${binary}-x86_64-linux-gnu"
-  sudo install -m 755 "${binary}-x86_64-linux-gnu" "/usr/local/bin/${binary}"
-done
+sudo bash install.sh --from-dir /absolute/path/to/release-assets --no-start
 ```
 
-## Self-Update
+`--destdir /absolute/staging/root --from-dir /absolute/assets` stages files only,
+without executing downloaded binaries, touching host services or relabeling host
+files. It is a packaging/test mode, not a live rootless installation.
 
-If you already have a working installation, update with:
+## SELinux
+
+When SELinux is active, the installer requires `getenforce`, `restorecon` and
+`matchpathcon`. It applies the installed system policy's expected contexts to the
+installed executables and service unit, verifies the labels, and checks the socket
+when starting the service. Labels inherited from a download/temp directory are
+not treated as suitable installation labels. Enforcing remains Enforcing and
+Permissive remains Permissive.
+
+The installer never runs `setenforce`, writes SELinux configuration, changes
+booleans, generates `audit2allow` rules, installs a policy module or relabels the
+whole filesystem. Existing policy customizations remain authoritative. If expected
+labels cannot be established or startup is denied, installation fails rather than
+silently weakening host protection.
+
+Correct file labels do not prove that every SELinux policy permits every SPM
+operation. Strict/custom policies may require separately reviewed integration.
+For a failure, inspect only the relevant service/audit records:
 
 ```bash
-# Fetch the published five-binary bundle (may differ from this local build)
-spm self-update
-
-# Restart the daemon to use the new version
-sudo systemctl restart spmd
+sudo systemctl status spmd.service
+sudo journalctl -u spmd.service -b
+sudo ausearch -m AVC,USER_AVC -ts recent
 ```
 
-See [usage.md](usage.md#self-update) for details.
+`ausearch` requires the system audit utilities. Diagnose the denied path, domain
+and operation before changing policy. Do not disable enforcement to pass a test.
+See [Red Hat's SELinux guidance](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/system_design_guide/using_selinux)
+on restoring expected contexts and investigating denials.
 
-## Build from Source
+Staging and mocked-policy tests check installer behavior; this release has not
+been tested on a separate SELinux Enforcing machine. No claim of universal
+SELinux distribution compatibility is made.
+
+## AppArmor
+
+The installer detects an enabled AppArmor kernel module and preserves existing
+profiles and systemd `AppArmorProfile` settings. It does not load a generated
+profile, disable a profile, switch one to complain mode or add broad permissions.
+After startup, where the kernel exposes it, the daemon's AppArmor context is
+reported. Service and socket checks must still pass under the actual policy.
+
+A policy denying daemon startup triggers the same installation failure and
+recovery path. Use `journalctl -u spmd.service` and relevant kernel `apparmor="DENIED"`
+records to diagnose it. File contexts managed by SELinux and path/domain rules
+managed by AppArmor are different mechanisms; `restorecon` does not repair an
+AppArmor denial. Installing SPM does not authorize an application's host AppArmor
+integration or Chromium user-namespace policy changes.
+
+No dedicated SPM AppArmor confinement profile is claimed or silently installed.
+An existing distribution/custom profile may require separately reviewed changes.
+The installer tests exercise staging and policy adapters, not every active
+AppArmor profile or SELinux/AppArmor combination.
+
+## Build from source
 
 ```bash
-git clone https://github.com/Aloosh101/Samad-Package-Manager spm
+git clone --branch v0.4.0-beta.1 https://github.com/Aloosh101/Samad-Package-Manager spm
 cd spm
-cargo build --release
-sudo cp target/release/spm /usr/local/bin/spm
-sudo cp target/release/spmd /usr/local/bin/spmd
-sudo install -m 755 target/release/spm-sandbox-worker /usr/local/bin/spm-sandbox-worker
-sudo install -m 755 target/release/spm-runtime-worker /usr/local/bin/spm-runtime-worker
-sudo install -m 755 target/release/spm-script-worker /usr/local/bin/spm-script-worker
+cargo build --locked --release --bins
 ```
 
-### Requirements
+Rust 1.92+ and native build dependencies are required. The source release also
+contains vendored dependencies for offline Cargo builds. For manual installation,
+install all five binaries together and restore/verify contexts on SELinux systems;
+prefer the installer for the checked service/backup path. Do not copy a mixture
+of worker versions into a live installation.
 
-- Rust 1.92+ (required by the locked dependencies)
-- Linux kernel 5.10+ (for sandbox features)
-- systemd (optional, for daemon socket activation)
+## After installation
 
-## Post-Install
+`spm --help` and completions work locally. Package-management commands require the
+daemon. Initialization is explicit:
 
 ```bash
-# Initialize SPM
 sudo spm init
-
-# Start the daemon
-sudo spmd &
-
-# Or install as a systemd service and start it
-sudo spm init --install-daemon
-sudo systemctl enable --now spmd
-
-# Verify daemon is running
-spm ps
-
-# Add a repository
-spm repo add debian --source deb \
-  --mirror https://deb.debian.org/debian
-
-# Update metadata
-spm update
-
-# Install a package
-spm install hello
+sudo spm repo list
+sudo spm repo doctor --offline
 ```
 
-## Supported Architectures
+Configure and trust the intended repository channels before fetching packages.
+Read [the illustrated flow](package-installation-flow.md) and
+[usage](usage.md), including `--no-refresh`, consent and support limits.
 
-| Architecture | Asset suffix |
-|---|---|
-| x86_64 | `x86_64-linux-gnu` |
-| aarch64 | `aarch64-linux-gnu` |
-| armv7 | `armv7-linux-gnueabihf` |
-| i686 | `i686-linux-gnu` |
-| riscv64 | `riscv64-linux-gnu` |
-
-Application sandboxing requires a root-owned `spm-sandbox-worker` alongside the CLI, with root-owned non-writable ancestors. Install the source-built helper there too. Strict/Full require supported Linux namespaces, seccomp and Landlock; Full additionally requires delegated cgroup v2 permissions. Initialization and completion generation do not require a running daemon. See [hardening status](hardening-status.md).
-
-
-SPM 0.4.0 also ships `spm-script-worker` for explicitly authorized fresh-DEB
-script compatibility on Linux x86_64. Install the complete five-binary bundle;
-when upgrading an older four-binary release, rerun the installer rather than
-relying on its old updater. `sudo spm init --install-daemon` installs the required
-systemd delegation drop-in and restarts the service. Missing namespaces or
-resource delegation fail before script execution. See [script compatibility](script-compatibility.md).
+`spm self-update` uses the stable GitHub release channel by default. A prerelease is not
+implicitly the stable `latest` release; use this beta's versioned installer to
+select it with the installer's SELinux/AppArmor and startup checks. The daemon's
+self-update transaction does not provide all those installer checks. The beta does not change another installed version unless you run an
+installation/update command.

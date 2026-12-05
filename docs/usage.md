@@ -277,18 +277,23 @@ spm group list
 ## Self-Update
 
 ```bash
-# Update spm + spmd to latest version
+# Update the matching five-binary bundle from the default stable release channel
 spm self-update
 
 # Check for updates without installing
 spm self-update --check
 
 # Update to a specific version
-spm self-update --version 0.3.7
+spm self-update --version 0.4.0
 
 # After update, restart the daemon
 sudo systemctl restart spmd
 ```
+
+The default query uses GitHub's stable `latest` channel; prereleases require an
+explicit versioned selection. Prefer the [reviewed beta installer](installation.md)
+for SELinux/AppArmor-aware installation/startup verification. The daemon's
+self-update transaction is not the same as that installer's policy checks.
 
 ## Shell Completions
 

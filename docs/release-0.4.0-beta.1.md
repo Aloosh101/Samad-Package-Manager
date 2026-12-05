@@ -38,7 +38,7 @@ installed as a release test.
 
 Release verification on 2026-12-06:
 
-- 723 library tests passed; eight optional tests were excluded from the ordinary
+- 724 library tests passed; eight optional tests were excluded from the ordinary
   suite. Binary, command and removal-confirmation tests passed.
 - Twelve focused native script compiler tests passed, including virtual absolute
   links, dangling links, compound guard associativity and rejected side effects.
@@ -46,4 +46,8 @@ Release verification on 2026-12-06:
 - Explicit temporary-fixture tests passed for private runtime execution with
   Normal and Restricted policies and signed DEB/RPM/SAM lifecycle operations
   without external package engines.
+- Eight installer staging and SELinux adapter fixtures passed without live host
+  installation. The installer preserves AppArmor policy, verifies required
+  SELinux labels and refuses incomplete service startup; no test on a separate
+  SELinux Enforcing host or all custom AppArmor profiles is claimed.
 - Source is shipped with Cargo.lock, vendored dependencies and license files.

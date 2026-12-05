@@ -438,9 +438,9 @@ pub enum SpmCommand {
         file: Option<String>,
     },
 
-    /// Update spm and spmd to the latest version
+    /// Update the matching five-binary SPM bundle
     #[command(
-        after_help = "Downloads the latest release binary from GitHub and replaces /usr/bin/spm and /usr/bin/spmd.\nRequires spmd running (root).\n\nExamples:\n  spm self-update                     Update to latest version\n  spm self-update --check             Check for updates without installing\n  spm self-update --version 0.4.1     Update to a specific version"
+        after_help = "Downloads a matching five-binary release from Aloosh101/Samad-Package-Manager and replaces the trusted installation bundle.\nRequires spmd running (root).\n\nExamples:\n  spm self-update                     Update to latest version\n  spm self-update --check             Check for updates without installing\n  spm self-update --version 0.4.1     Update to a specific version"
     )]
     SelfUpdate {
         /// Only check for updates, don't install

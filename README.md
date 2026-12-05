@@ -51,7 +51,7 @@ provides Linux x86_64 GNU binaries; it is not the stable `latest` release channe
 | Capability | Status |
 |---|---|
 | In-process `.deb` / `.rpm` / `.sam` extraction | Validated in-process parsers; unsupported inputs fail explicitly |
-| BLAKE3 content-addressed store with deduplication | ✅ |
+| BLAKE3 content-addressed objects and sharing | Compatible immutable objects can be reused; real savings depend on retained data |
 | PubGrub dependency solver with TTL cache | Exact provider metadata, version checks and shared transaction paths |
 | Linux namespace sandboxing | Unprivileged worker; kernel support required |
 | Seccomp BPF syscall filtering | Enforced by Strict/Full worker |
@@ -67,7 +67,7 @@ provides Linux x86_64 GNU binaries; it is not the stable `latest` release channe
 | Offline LAN distribution | Planned; local Unix socket is not LAN transport |
 | Btrfs snapshot integration | Offline recovery staging; no live root replacement |
 | Shell completions (bash/zsh/fish) | `spm completions bash/zsh/fish` |
-| Systemd socket activation | ✅ |
+| systemd daemon service | Installer checks service startup; boot enablement is explicit |
 | Sandbox list / run (`spm sandbox`) | Requires installed `spm-sandbox-worker` and supported Linux isolation |
 | Hardware detection (`spm detect`) | ✅ |
 | Package build (`spm build`) | SAM payload signing implemented |

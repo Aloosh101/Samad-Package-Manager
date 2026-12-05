@@ -8,6 +8,19 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
 };
+pub(super) fn release_api_url(version: Option<&str>) -> SpmResult<String> {
+    const BASE: &str = "https://api.github.com/repos/Aloosh101/Samad-Package-Manager/releases";
+    match version {
+        None => Ok(format!("{BASE}/latest")),
+        Some(version) => {
+            let version = version.strip_prefix('v').unwrap_or(version);
+            if !version.starts_with(|c: char| c.is_ascii_digit()) || !version.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) {
+                return Err(SpmError::other("Invalid release version"));
+            }
+            Ok(format!("{BASE}/tags/v{version}"))
+        }
+    }
+}
 pub(super) const BINARIES: [&str; 5] = [
     "spm",
     "spmd",
@@ -77,6 +90,16 @@ pub(super) fn install_bundle_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_urls_use_the_published_repository_and_exact_tag() {
+        assert_eq!(release_api_url(None).unwrap(), "https://api.github.com/repos/Aloosh101/Samad-Package-Manager/releases/latest");
+        for version in ["0.4.0-beta.1", "v0.4.0-beta.1"] {
+            assert_eq!(release_api_url(Some(version)).unwrap(), "https://api.github.com/repos/Aloosh101/Samad-Package-Manager/releases/tags/v0.4.0-beta.1");
+        }
+        for version in ["", "../latest", "0.4.0?x=y", "0.4.0/other", "vv0.4.0"] {
+            assert!(release_api_url(Some(version)).is_err());
+        }
+    }
     #[test]
     fn incomplete_bundle_never_replaces_existing_binaries() {
         let root = tempfile::tempdir().unwrap();
