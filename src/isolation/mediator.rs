@@ -114,9 +114,7 @@ impl ConflictMediator {
                 Ok(Resolution::Proceed)
             }
             ResolutionOption::SandboxInstall { .. } => Ok(Resolution::SandboxInstall),
-            ResolutionOption::ForceReplace { .. } => {
-                Ok(Resolution::Proceed)
-            }
+            ResolutionOption::ForceReplace { .. } => Ok(Resolution::Proceed),
             ResolutionOption::Cancel { .. } => Ok(Resolution::Cancelled),
         }
     }
@@ -196,9 +194,7 @@ impl ConflictMediator {
                 risk: RiskLevel::None,
             },
             ResolutionOption::ForceReplace {
-                description: format!(
-                    "Remove the foreign package and install SPM version (may break other applications)"
-                ),
+                description: "Remove the foreign package and install SPM version (may break other applications)".to_string(),
                 risk: RiskLevel::High,
             },
             ResolutionOption::Cancel {
@@ -339,10 +335,7 @@ mod tests {
             options[1],
             ResolutionOption::SandboxInstall { .. }
         ));
-        assert!(matches!(
-            options[2],
-            ResolutionOption::ForceReplace { .. }
-        ));
+        assert!(matches!(options[2], ResolutionOption::ForceReplace { .. }));
         assert!(matches!(options[3], ResolutionOption::Cancel { .. }));
     }
 
@@ -354,12 +347,10 @@ mod tests {
             version: "1.24.0".into(),
             files_count: 42,
         };
-        let options = vec![
-            ResolutionOption::Cancel {
-                description: "cancel".into(),
-                risk: RiskLevel::None,
-            },
-        ];
+        let options = vec![ResolutionOption::Cancel {
+            description: "cancel".into(),
+            risk: RiskLevel::None,
+        }];
         ConflictMediator::show_conflict_ui("nginx", PackageManager::Apt, &info, &options);
     }
 

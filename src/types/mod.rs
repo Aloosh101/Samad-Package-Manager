@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 astech team
 
-mod package;
 mod config;
-mod version;
 mod db;
+mod package;
+mod version;
 
-pub use package::*;
 pub use config::*;
-pub use version::*;
 pub use db::*;
+pub use package::*;
+pub use version::*;
 
 #[cfg(test)]
 mod tests {
@@ -33,9 +33,7 @@ mod tests {
             sandbox_path: Some("/custom/sandbox".into()),
             log_level: Some("debug".into()),
             auto_snapshot: Some(true),
-            prefer_newest: None,
             auto_update_interval: None,
-            preferred_source: None,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let deserialized: SpmConfig = serde_json::from_str(&json).unwrap();
@@ -147,6 +145,11 @@ mod tests {
     #[test]
     fn test_repo_config_serialize() {
         let rc = RepoConfig {
+            metalink: None,
+            mirrorlist: None,
+            metadata_auth: None,
+        release_max_age_days: None,
+            key_fingerprints: None,
             source: RepoSource::Deb,
             distro: Some("ubuntu".into()),
             codename: Some("noble".into()),
@@ -174,8 +177,14 @@ mod tests {
 
     #[test]
     fn test_sandbox_level_serde() {
-        assert_eq!(serde_json::to_string(&SandboxLevel::None).unwrap(), "\"none\"");
-        assert_eq!(serde_json::to_string(&SandboxLevel::Full).unwrap(), "\"full\"");
+        assert_eq!(
+            serde_json::to_string(&SandboxLevel::None).unwrap(),
+            "\"none\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SandboxLevel::Full).unwrap(),
+            "\"full\""
+        );
     }
 
     #[test]

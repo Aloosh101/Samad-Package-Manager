@@ -1,48 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 astech team
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::sync::mpsc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-static PROGRESS_TX: LazyLock<Mutex<HashMap<u32, mpsc::Sender<String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub fn set_progress_tx(uid: u32, tx: mpsc::Sender<String>) {
-    if let Ok(mut guard) = PROGRESS_TX.lock() {
-        guard.insert(uid, tx);
-    }
+tokio::task_local! {
+    static REQUEST_PROGRESS: mpsc::Sender<String>;
+}
+thread_local! {
+    static WORKER_PROGRESS: std::cell::RefCell<Option<mpsc::Sender<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn clear_progress_tx(uid: u32) {
-    if let Ok(mut guard) = PROGRESS_TX.lock() {
-        guard.remove(&uid);
-    }
+fn progress_sender() -> Option<mpsc::Sender<String>> {
+    REQUEST_PROGRESS
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| WORKER_PROGRESS.with(|slot| slot.borrow().clone()))
 }
 
-fn send_progress(uid: u32, msg: String) {
-    if let Ok(guard) = PROGRESS_TX.lock() {
-        if let Some(ref tx) = guard.get(&uid) {
-            let _ = tx.send(msg);
+pub fn progress_active() -> bool {
+    progress_sender().is_some()
+}
+
+pub async fn with_request_progress<F: std::future::Future>(
+    sender: mpsc::Sender<String>,
+    future: F,
+) -> F::Output {
+    REQUEST_PROGRESS.scope(sender, future).await
+}
+
+/// Carry the request channel into blocking workers, then restore the worker's
+/// previous context even if the operation panics. Channels never belong to UIDs.
+pub fn spawn_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let sender = progress_sender();
+    tokio::task::spawn_blocking(move || with_worker_progress(sender, work))
+}
+
+pub fn with_worker_progress<F: FnOnce() -> R, R>(
+    sender: Option<mpsc::Sender<String>>,
+    work: F,
+) -> R {
+    struct Restore(Option<mpsc::Sender<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_PROGRESS.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-}
-
-thread_local! {
-    static CURRENT_UID: std::cell::RefCell<Option<u32>> = const { std::cell::RefCell::new(None) };
-}
-
-pub fn set_current_uid(uid: u32) {
-    CURRENT_UID.with(|c| *c.borrow_mut() = Some(uid));
-}
-
-pub fn clear_current_uid() {
-    CURRENT_UID.with(|c| *c.borrow_mut() = None);
-}
-
-fn current_uid() -> Option<u32> {
-    CURRENT_UID.with(|c| *c.borrow())
+    let previous = WORKER_PROGRESS.with(|slot| slot.replace(sender));
+    let _restore = Restore(previous);
+    work()
 }
 
 const RESET: &str = "\x1b[0m";
@@ -55,8 +65,63 @@ const BLUE: &str = "\x1b[34m";
 const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+#[repr(u8)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+static COLOR_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_color_mode(mode: ColorMode) {
+    COLOR_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn color_enabled(mode: ColorMode, tty: bool, no_color: bool, dumb: bool) -> bool {
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => tty && !no_color && !dumb,
+    }
+}
+pub fn terminal_colors(tty: bool) -> bool {
+    let mode = match COLOR_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ColorMode::Always,
+        2 => ColorMode::Never,
+        _ => ColorMode::Auto,
+    };
+    color_enabled(
+        mode,
+        tty,
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var("TERM").as_deref() == Ok("dumb"),
+    )
+}
 fn is_color_terminal() -> bool {
-    std::env::var("NO_COLOR").is_err() && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
+    use std::io::IsTerminal;
+    !progress_active() && terminal_colors(std::io::stderr().is_terminal())
+}
+/// Never interpret controls supplied by repository metadata or daemon messages.
+pub fn safe_terminal_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+pub fn safe_output_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect()
+}
+pub fn style_event(text: &str, level: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    let color = match level {
+        "success" => GREEN,
+        "warn" => YELLOW,
+        "error" => RED,
+        "detail" => DIM,
+        _ => CYAN,
+    };
+    format!("{color}{text}{RESET}")
 }
 
 fn colored(color: &str, text: impl std::fmt::Display) -> String {
@@ -111,11 +176,12 @@ fn clean_msg(msg: &str) -> String {
     msg.replace('\n', " ").replace('\r', "")
 }
 
+pub fn try_send_msg(msg: impl std::fmt::Display) -> bool {
+    progress_sender().is_some_and(|sender| sender.send(clean_msg(&msg.to_string())).is_ok())
+}
+
 pub fn send_msg(msg: impl std::fmt::Display) {
-    let s = clean_msg(&msg.to_string());
-    if let Some(uid) = current_uid() {
-        send_progress(uid, s);
-    }
+    let _ = try_send_msg(msg);
 }
 
 pub fn section(title: impl std::fmt::Display) {
@@ -140,10 +206,22 @@ pub fn step_warn(msg: impl std::fmt::Display) {
 
 pub fn step_error(msg: impl std::fmt::Display) {
     eprintln!("  {} {}", red("✖"), msg);
+    send_msg(format!("error: {msg}"));
 }
 
-pub fn result_summary(name: &str, version: &str, pkg_type: &str, file_count: usize, elapsed: Duration) {
-    println!("\n  {} {} {} ({}) — {} files recorded {}",
+pub fn result_summary(
+    name: &str,
+    version: &str,
+    pkg_type: &str,
+    file_count: usize,
+    elapsed: Duration,
+) {
+    send_msg(format!(
+        "success: {name} v{version} ({pkg_type}) — {file_count} files recorded ({})",
+        fmt_duration(elapsed)
+    ));
+    println!(
+        "\n  {} {} {} ({}) — {} files recorded {}",
         green("✔"),
         bold(name),
         dim(format!("v{}", version)),
@@ -155,10 +233,16 @@ pub fn result_summary(name: &str, version: &str, pkg_type: &str, file_count: usi
 
 pub fn result_message(msg: impl std::fmt::Display) {
     println!("  {} {}", green("✔"), msg);
+    send_msg(format!("success: {msg}"));
 }
 
 pub fn remove_message(name: &str, elapsed: Duration) {
-    println!("  {} {} {}",
+    send_msg(format!(
+        "success: {name} removed ({})",
+        fmt_duration(elapsed)
+    ));
+    println!(
+        "  {} {} {}",
         green("✔"),
         bold(name),
         dim(format!("({})", fmt_duration(elapsed))),
@@ -178,7 +262,12 @@ pub fn show_installed_info(pkg: &crate::types::InstalledPackage, file_count: usi
     };
 
     println!();
-    eprintln!("  {} {} {}", bold("📦"), bold(name), dim(format!("v{}", version)));
+    eprintln!(
+        "  {} {} {}",
+        bold("📦"),
+        bold(name),
+        dim(format!("v{}", version))
+    );
     eprintln!("  {}", dim("  ──"));
     eprintln!("  {:>12} : {}", dim("Package"), green(name));
     eprintln!("  {:>12} : {}", dim("Version"), green(version));
@@ -206,7 +295,9 @@ pub fn fmt_size(bytes: f64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
     let mut b = bytes;
     for u in UNITS {
-        if b < 1024.0 { return format!("{:.1} {}", b, u); }
+        if b < 1024.0 {
+            return format!("{:.1} {}", b, u);
+        }
         b /= 1024.0;
     }
     format!("{:.1} GB", b * 1024.0)
@@ -235,7 +326,10 @@ impl Spinner {
         let msg = message.into();
         Self::print_frame(0, &msg);
         send_msg(&msg);
-        Spinner { message: msg, spin: 1 }
+        Spinner {
+            message: msg,
+            spin: 1,
+        }
     }
 
     pub fn tick(&mut self) {
@@ -355,8 +449,7 @@ impl ProgressBar {
         self.last_update = now;
         self.spin += 1;
 
-        let spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".as_bytes();
-        let ch = spinner[self.spin % spinner.len()] as char;
+        let ch = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().nth(self.spin % 10).unwrap();
         let elapsed = now.duration_since(self.start);
         let downloaded = self.downloaded as f64;
         let speed = if elapsed.as_secs_f64() > 0.0 {
@@ -368,9 +461,10 @@ impl ProgressBar {
         let bar = match self.total {
             Some(total) if total > 0 => {
                 let pct = downloaded / total as f64 * 100.0;
-                let w = 30usize;
-                let f = (pct / 100.0 * w as f64) as usize;
-                format!("[{}]",
+                let w = 16usize;
+                let f = ((pct / 100.0 * w as f64) as usize).min(w);
+                format!(
+                    "[{}]",
                     String::from_iter(
                         std::iter::repeat_n('█', f)
                             .chain(std::iter::repeat_n('░', w.saturating_sub(f)))
@@ -380,7 +474,8 @@ impl ProgressBar {
             _ => "[━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━]".into(),
         };
 
-        eprint!("\r  {} 📥 [{}] {} {} ({}) {}       ",
+        eprint!(
+            "\r  {} 📥 [{}] {} {} ({}) {}       ",
             ch,
             fmt_duration(elapsed),
             bar,
@@ -388,51 +483,91 @@ impl ProgressBar {
             fmt_speed(speed),
             self.message,
         );
-        if current_uid().is_some() {
-            let pct = self.total.map(|t| if t > 0 { downloaded / t as f64 * 100.0 } else { 0.0 });
+        if progress_active() {
+            let pct = self.total.map(|t| {
+                if t > 0 {
+                    downloaded / t as f64 * 100.0
+                } else {
+                    0.0
+                }
+            });
             let pct_str = pct.map(|p| format!(" {:.0}%", p)).unwrap_or_default();
-            send_msg(format!("📥 {}{} ({} {})", self.message, pct_str, fmt_size(downloaded), fmt_speed(speed)));
+            send_msg(format!(
+                "📥 {} {}{} {}/{} {}{}",
+                self.message,
+                bar,
+                pct_str,
+                fmt_size(downloaded),
+                self.total
+                    .map(|total| fmt_size(total as f64))
+                    .unwrap_or_else(|| "?".into()),
+                fmt_speed(speed),
+                self.total
+                    .filter(|total| *total as f64 > downloaded && speed > 0.0)
+                    .map(|total| format!(
+                        " ETA {}",
+                        fmt_duration(Duration::from_secs_f64((total as f64 - downloaded) / speed))
+                    ))
+                    .unwrap_or_default()
+            ));
         }
         true
     }
 
     /// Mark complete. Shows either a resume or normal finish message.
     pub fn finish(&mut self, label: &str) {
-        if self.finished { return; }
+        if self.finished {
+            return;
+        }
         self.finished = true;
         let elapsed = self.start.elapsed();
-        eprintln!("\r  {} {} {}  [{}]        ",
+        eprintln!(
+            "\r  {} {} {}  [{}]        ",
             green("✔"),
             label,
             dim(fmt_size(self.downloaded as f64)),
             dim(fmt_duration(elapsed)),
         );
-        send_msg(format!("✔ {} {} [{}]", label, fmt_size(self.downloaded as f64), fmt_duration(elapsed)));
+        send_msg(format!(
+            "✔ {} {} [{}]",
+            label,
+            fmt_size(self.downloaded as f64),
+            fmt_duration(elapsed)
+        ));
     }
 
     /// Mark complete when the download was resumed (partial).
     pub fn finish_resumed(&mut self, label: &str, resumed_from: u64) {
-        if self.finished { return; }
+        if self.finished {
+            return;
+        }
         self.finished = true;
         let elapsed = self.start.elapsed();
         let resumed_bytes = self.downloaded.saturating_sub(resumed_from);
-        eprintln!("\r  {} {} {}  {}  [{}]        ",
+        eprintln!(
+            "\r  {} {} {}  {}  [{}]        ",
             green("✔"),
             label,
             dim(fmt_size(self.downloaded as f64)),
             dim(format!("[+{}]", fmt_size(resumed_bytes as f64))),
             dim(fmt_duration(elapsed)),
         );
-        send_msg(format!("✔ {} {} [+{}] [{}]", label, fmt_size(self.downloaded as f64), fmt_size(resumed_bytes as f64), fmt_duration(elapsed)));
+        send_msg(format!(
+            "✔ {} {} [+{}] [{}]",
+            label,
+            fmt_size(self.downloaded as f64),
+            fmt_size(resumed_bytes as f64),
+            fmt_duration(elapsed)
+        ));
     }
 
     /// Mark as failed.
     pub fn fail(&mut self, msg: impl std::fmt::Display) {
-        if self.finished { return; }
+        if self.finished {
+            return;
+        }
         self.finished = true;
-        eprintln!("\r  {} {} {}        ",
-            red("✖"), self.message, msg,
-        );
+        eprintln!("\r  {} {} {}        ", red("✖"), self.message, msg,);
         send_msg(format!("✖ {} {}", self.message, msg));
     }
 }
@@ -545,5 +680,93 @@ mod tests {
     #[test]
     fn test_fmt_duration_zero() {
         assert_eq!(fmt_duration(Duration::from_secs(0)), "0ms");
+    }
+}
+
+#[cfg(test)]
+mod streaming_regression_tests {
+    #[test]
+    fn blocking_work_must_deliver_progress_before_it_finishes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.block_on(super::with_request_progress(tx, async {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let worker = super::spawn_blocking(move || {
+                super::step_info("worker started");
+                blocked.recv().unwrap();
+            });
+            let received = rx.recv_timeout(std::time::Duration::from_secs(2));
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(received.unwrap(), "info: worker started");
+        }));
+    }
+    #[test]
+    fn simultaneous_requests_have_separate_progress_channels() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (first, first_events) = std::sync::mpsc::channel();
+        let (second, second_events) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            tokio::join!(
+                super::with_request_progress(first, async {
+                    super::spawn_blocking(|| super::send_msg("first request"))
+                        .await
+                        .unwrap();
+                }),
+                super::with_request_progress(second, async {
+                    super::spawn_blocking(|| super::send_msg("second request"))
+                        .await
+                        .unwrap();
+                })
+            );
+        });
+        assert_eq!(first_events.try_recv().unwrap(), "first request");
+        assert_eq!(second_events.try_recv().unwrap(), "second request");
+        assert!(first_events.try_recv().is_err());
+        assert!(second_events.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod color_policy_tests {
+    #[test]
+    fn explicit_policy_and_auto_detection() {
+        assert!(!super::color_enabled(
+            super::ColorMode::Auto,
+            false,
+            false,
+            false
+        ));
+        assert!(!super::color_enabled(
+            super::ColorMode::Auto,
+            true,
+            true,
+            false
+        ));
+        assert!(!super::color_enabled(
+            super::ColorMode::Auto,
+            true,
+            false,
+            true
+        ));
+        assert!(super::color_enabled(
+            super::ColorMode::Always,
+            false,
+            true,
+            true
+        ));
+        assert!(!super::color_enabled(
+            super::ColorMode::Never,
+            true,
+            false,
+            false
+        ));
+    }
+    #[test]
+    fn remote_control_characters_never_reach_renderer() {
+        assert_eq!(
+            super::safe_terminal_text("hello\x1b[31m\rworld\n"),
+            "hello[31mworld"
+        );
     }
 }

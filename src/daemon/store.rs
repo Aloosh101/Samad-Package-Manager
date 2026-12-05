@@ -10,6 +10,12 @@ pub struct DaemonStoreManager {
     store_path: PathBuf,
 }
 
+impl Default for DaemonStoreManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DaemonStoreManager {
     pub fn new() -> Self {
         Self {

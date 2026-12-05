@@ -5,19 +5,32 @@ pub(crate) mod debian;
 pub(crate) mod download;
 pub(crate) mod elf_scan;
 pub(crate) mod gs;
-pub(crate) mod rpm;
 pub(crate) mod scan;
 pub(crate) mod verify;
 
-use std::collections::HashMap;
 use chrono::Utc;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use crate::config::paths;
 use crate::error::{SpmError, SpmResult};
 use crate::types::*;
-use crate::verify::{verify_manifest_signature, SignatureStatus};
+
+pub(crate) fn validate_package_name(name: &str) -> SpmResult<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    {
+        return Err(SpmError::invalid_format(
+            "Invalid package name for SPM metadata paths",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) struct PackageConflict {
     pub(crate) owner: String,
@@ -30,6 +43,7 @@ pub(crate) struct FetchedPackage {
     pub(crate) manifest: Manifest,
     pub(crate) conflicting_packages: Vec<String>,
     pub(crate) scripts: super::scripts::Scripts,
+    pub(crate) host_scripts: Option<super::compatibility::host::ValidatedHostScripts>,
     pub(crate) elf_needed: Vec<String>,
     #[allow(dead_code)]
     pub(crate) _tmp_dir: Option<tempfile::TempDir>,
@@ -45,36 +59,81 @@ impl Clone for FetchedPackage {
             conflicting_packages: self.conflicting_packages.clone(),
             scripts: self.scripts.clone(),
             elf_needed: self.elf_needed.clone(),
+            host_scripts: None,
             _tmp_dir: None,
         }
     }
 }
 
-pub(crate) fn fetch_and_extract(name: &str, repo_name: &str, repo_config: &RepoConfig, replace: bool, conn: &rusqlite::Connection) -> SpmResult<FetchedPackage> {
+pub(crate) fn fetch_and_extract(
+    name: &str,
+    repo_name: &str,
+    repo_config: &RepoConfig,
+    replace: bool,
+    conn: &rusqlite::Connection,
+) -> SpmResult<FetchedPackage> {
+    fetch_with_candidate(name, repo_name, repo_config, replace, conn, None)
+}
+
+pub(crate) fn fetch_planned_and_extract(
+    expected: &PackageId,
+    repo_name: &str,
+    config: &RepoConfig,
+    replace: bool,
+    conn: &rusqlite::Connection,
+) -> SpmResult<FetchedPackage> {
+    let candidate = expected.candidate.as_ref().ok_or_else(|| {
+        SpmError::resolution_failed(
+            "Approved plan lacks an authenticated archive identity; refresh and replan",
+        )
+    })?;
+    if !candidate.matches(expected) || candidate.repository != repo_name {
+        return Err(SpmError::resolution_failed(
+            "Archive candidate differs from approved package",
+        ));
+    }
+    fetch_with_candidate(
+        &expected.name,
+        repo_name,
+        config,
+        replace,
+        conn,
+        Some(candidate),
+    )
+}
+
+fn fetch_with_candidate(
+    name: &str,
+    repo_name: &str,
+    repo_config: &RepoConfig,
+    replace: bool,
+    conn: &rusqlite::Connection,
+    candidate: Option<&crate::package::candidate::PackageCandidate>,
+) -> SpmResult<FetchedPackage> {
     let tmp_dir_obj = tempfile::tempdir()
         .map_err(|e| SpmError::other(format!("Failed to create temp directory: {e}")))?;
     let tmp_dir = tmp_dir_obj.path().to_string_lossy().to_string();
 
-    let result = match repo_config.source {
-        RepoSource::Deb => fetch_deb_to_temp(name, repo_name, repo_config, &tmp_dir),
-        RepoSource::Rpm => fetch_rpm_to_temp(name, repo_name, repo_config, &tmp_dir),
-        RepoSource::Native => fetch_native_to_temp(name, repo_name, repo_config, &tmp_dir),
-    };
-
-    let mut fetched = match result {
-        Ok(f) => f,
-        Err(primary_err) => {
-            tracing::debug!("Primary fetch failed for '{}': {primary_err}. Trying cross-format fallback...", name);
-            match fetch_cross_format_fallback(name, &tmp_dir) {
-                Ok(f) => f,
-                Err(_) => return Err(primary_err),
-            }
+    let mut fetched = if let Some(candidate) = candidate {
+        fetch_candidate_to_temp(candidate, repo_config, &tmp_dir)?
+    } else {
+        match repo_config.source {
+            RepoSource::Deb => fetch_deb_to_temp(name, repo_name, repo_config, &tmp_dir)?,
+            RepoSource::Rpm => fetch_rpm_to_temp(name, repo_name, repo_config, &tmp_dir)?,
+            RepoSource::Native => fetch_native_to_temp(name, repo_name, repo_config, &tmp_dir)?,
         }
     };
 
+    super::scripts::ensure_engine_independent(&fetched.scripts)?;
+    crate::package::compatibility::preflight_manifest(&fetched.pkg.name, &fetched.manifest)?;
+    validate_package_name(&fetched.pkg.name)?;
     // Preserve SAM v2 fields from the original manifest (if available from SAM archive)
     let original_manifest = std::mem::take(&mut fetched.manifest);
-    let mut manifest = build_manifest(&fetched.pkg, Some(&fetched.extracted_dir))?;
+    let mut manifest = if fetched.pkg.format == PackageFormat::Sam {
+        original_manifest.clone()
+    } else {
+        build_manifest(&fetched.pkg, Some(&fetched.extracted_dir))?
+    };
     if !original_manifest.systemd_units.is_empty()
         || !original_manifest.sysusers.is_empty()
         || !original_manifest.tmpfiles.is_empty()
@@ -91,38 +150,94 @@ pub(crate) fn fetch_and_extract(name: &str, repo_name: &str, repo_config: &RepoC
         manifest.triggers = original_manifest.triggers;
         manifest.obsoletes = original_manifest.obsoletes;
         manifest.conffiles = original_manifest.conffiles;
-        manifest.format_version = original_manifest.format_version.max(manifest.format_version);
+        manifest.format_version = original_manifest
+            .format_version
+            .max(manifest.format_version);
         manifest.source = original_manifest.source.or(manifest.source);
         manifest.signature = original_manifest.signature.or(manifest.signature);
     }
-    let (files, conflicts) = scan::scan_extracted_files(conn, name, &fetched.extracted_dir, &fetched.pkg, &tmp_dir)?;
+    let (files, conflicts) =
+        scan::scan_extracted_files(conn, name, &fetched.extracted_dir, &fetched.pkg, &tmp_dir)?;
     fetched.files = files;
     fetched.conflicting_packages = collect_conflicting_packages(&conflicts, replace, name);
 
-    fetched.elf_needed = elf_scan::scan_elf_needed(&fetched.extracted_dir);
+    fetched.elf_needed = elf_scan::scan_elf_needed(&fetched.extracted_dir)?;
 
     let sam_path = paths::sam_archive(name);
     let sam_result = super::sam::create_sam(
-        &manifest, &fetched.extracted_dir, None, &sam_path.to_string_lossy(),
+        &manifest,
+        &fetched.extracted_dir,
+        None,
+        &sam_path.to_string_lossy(),
     );
     if let Err(e) = sam_result {
-        tracing::warn!("Failed to create .sam for {}: {}. Installing without .sam cache.", name, e);
+        tracing::warn!(
+            "Failed to create .sam for {}: {}. Installing without .sam cache.",
+            name,
+            e
+        );
     }
+    crate::package::compatibility::preflight_manifest(&fetched.pkg.name, &manifest)?;
     fetched.manifest = manifest;
     fetched._tmp_dir = Some(tmp_dir_obj);
 
-    fetched.pkg.format = PackageFormat::Sam;
+    fetched.pkg.source_repo = Some(repo_name.to_string());
 
     Ok(fetched)
 }
 
-pub(crate) fn fetch_cross_format_fallback(name: &str, _tmp_dir: &str) -> SpmResult<FetchedPackage> {
-    Err(SpmError::package_not_found(format!(
-        "Cross-format fallback: '{name}' not found in any format"
-    )))
+pub(crate) fn fetch_candidate_to_temp(
+    candidate: &crate::package::candidate::PackageCandidate,
+    config: &RepoConfig,
+    tmp_dir: &str,
+) -> SpmResult<FetchedPackage> {
+    fetch_candidate_mode(candidate, config, tmp_dir, crate::package::extract::ExtractionMode::Host)
 }
 
-pub(crate) fn collect_conflicting_packages(conflicts: &[PackageConflict], replace: bool, name: &str) -> Vec<String> {
+pub(crate) fn fetch_environment_candidate(candidate: &crate::package::candidate::PackageCandidate, config: &RepoConfig, tmp_dir: &str) -> SpmResult<FetchedPackage> {
+    fetch_candidate_mode(candidate, config, tmp_dir, crate::package::extract::ExtractionMode::Managed)
+}
+
+fn fetch_candidate_mode(candidate: &crate::package::candidate::PackageCandidate, config: &RepoConfig, tmp_dir: &str, mode: crate::package::extract::ExtractionMode) -> SpmResult<FetchedPackage> {
+    candidate.validate()?;
+    let archive = download::download_candidate(candidate)?;
+    if candidate.format == PackageFormat::Rpm {
+        verify::verify_rpm_archive(&archive, config)?;
+    }
+    let info = match candidate.format {
+        PackageFormat::Deb => super::deb::parse_deb_control(&archive.to_string_lossy())?,
+        PackageFormat::Rpm => super::rpm::parse_rpm_header(&archive.to_string_lossy())?,
+        PackageFormat::Sam => {
+            let manifest = super::sam::verify_archive(&archive.to_string_lossy())?;
+            crate::config::repos::check_native_key_scope(config, manifest.signature.as_ref())?;
+            Package {
+                name: manifest.name,
+                version: manifest.version,
+                architecture: manifest.architecture,
+                ..Package::default()
+            }
+        }
+    };
+    if info.name != candidate.name
+        || info.version != candidate.version
+        || info.architecture != candidate.architecture
+    {
+        return Err(SpmError::resolution_failed(
+            "Archive name, version or architecture differs from authenticated plan",
+        ));
+    }
+    match candidate.format {
+        PackageFormat::Deb => fetch_local_deb_mode(&archive, tmp_dir, mode),
+        PackageFormat::Rpm => fetch_local_rpm_mode(&archive, tmp_dir, mode),
+        PackageFormat::Sam => fetch_local_sam_mode(&archive, tmp_dir, mode),
+    }
+}
+
+pub(crate) fn collect_conflicting_packages(
+    conflicts: &[PackageConflict],
+    replace: bool,
+    name: &str,
+) -> Vec<String> {
     let mut packages: Vec<String> = Vec::new();
     for c in conflicts {
         if c.owner != name && !packages.contains(&c.owner) {
@@ -135,7 +250,10 @@ pub(crate) fn collect_conflicting_packages(conflicts: &[PackageConflict], replac
     packages
 }
 
-pub(crate) fn build_manifest(pkg: &InstalledPackage, extracted_dir: Option<&str>) -> SpmResult<Manifest> {
+pub(crate) fn build_manifest(
+    pkg: &InstalledPackage,
+    extracted_dir: Option<&str>,
+) -> SpmResult<Manifest> {
     let total_size = extracted_dir
         .map(|d| scan::dir_size(Path::new(d)))
         .unwrap_or(0);
@@ -168,14 +286,35 @@ pub(crate) fn build_manifest(pkg: &InstalledPackage, extracted_dir: Option<&str>
     })
 }
 
-fn host_arch() -> String {
-    let arch = std::env::consts::ARCH;
-    match arch {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "arm" => "armhf",
-        other => other,
-    }.to_string()
+pub(crate) fn select_repository_candidate(
+    name: &str,
+    repo_name: &str,
+    config: &RepoConfig,
+) -> SpmResult<crate::package::candidate::PackageCandidate> {
+    let mut index = crate::index::SonameIndex::new();
+    match config.source {
+        RepoSource::Deb => crate::index::deb::update_index(&mut index, repo_name, config)?,
+        RepoSource::Rpm => crate::index::rpm::update_index(&mut index, repo_name, config)?,
+        RepoSource::Native => crate::index::sam::update_index(&mut index, repo_name, config)?,
+    }
+    let candidate = index
+        .candidates
+        .into_iter()
+        .filter(|entry| entry.name == name)
+        .max_by(|a, b| {
+            if config.source == RepoSource::Deb {
+                crate::types::Version::compare_debian(&a.version, &b.version)
+            } else {
+                crate::types::Version::compare(&a.version, &b.version)
+            }
+        })
+        .ok_or_else(|| {
+            SpmError::package_not_found(format!(
+                "No authenticated archive candidate for {name} in {repo_name}"
+            ))
+        })?;
+    candidate.validate()?;
+    Ok(candidate)
 }
 
 pub(crate) fn fetch_deb_to_temp(
@@ -184,222 +323,11 @@ pub(crate) fn fetch_deb_to_temp(
     config: &RepoConfig,
     tmp_dir: &str,
 ) -> SpmResult<FetchedPackage> {
-    // Primary path: use locally cached Packages file to find the .deb URL
-    // (much faster — no need to re-download 56MB Packages.gz per package)
-    if config.mirrors.is_some() {
-        if let Ok(fetched) = fetch_deb_http_to_temp(name, repo_name, config, tmp_dir) {
-            return Ok(fetched);
-        }
-    }
-    // Fallback: download Packages.gz live from mirror and parse
-    if let (Some(mirrors), Some(codename), Some(components)) =
-        (&config.mirrors, &config.codename, &config.components)
-    {
-        let mirror = mirrors[0].trim_end_matches('/');
-        for component in components {
-            match debian::fetch_debian_package(name, None, mirror, codename, component) {
-                Ok(deb_bytes) => {
-                    let archive_name = format!("{}.deb", name);
-                    let deb_path = std::path::Path::new(tmp_dir).join(&archive_name);
-                    std::fs::write(&deb_path, &deb_bytes)?;
-
-                    let extracted_dir = format!("{}/root", tmp_dir);
-                    super::deb::extract_deb(
-                        &deb_path.to_string_lossy(),
-                        &extracted_dir,
-                    )?;
-
-                    let scripts_dir = format!("{}/scripts", tmp_dir);
-                    let scripts = super::scripts::extract_deb_scripts(
-                        &deb_path.to_string_lossy(),
-                        &scripts_dir,
-                    )?;
-
-                    let version = match super::deb::parse_deb_control(&deb_path.to_string_lossy()) {
-                        Ok(pkg) => pkg.version,
-                        Err(_) => "unknown".into(),
-                    };
-
-                    return Ok(FetchedPackage {
-                        extracted_dir,
-                        files: Vec::new(),
-                        manifest: Manifest {
-                            name: name.to_string(),
-                            version: version.clone(),
-                            ..Manifest::default()
-                        },
-                        pkg: InstalledPackage {
-                            name: name.to_string(),
-                            version,
-                            format: PackageFormat::Deb,
-                            install_type: InstallType::Native,
-                            manifest: None,
-                            install_date: Utc::now().to_rfc3339(),
-                            source_repo: Some(format!("deb-http:{}", repo_name)),
-                            store_hash: None,
-                            origin: InstallOrigin::Spm,
-                        },
-                        conflicting_packages: Vec::new(),
-                        scripts,
-                        elf_needed: Vec::new(),
-                        _tmp_dir: None,
-                    });
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "Pure Rust Debian fetch failed for '{}' from {}: {}. Trying next component.",
-                        name,
-                        mirror,
-                        e
-                    );
-                }
-            }
-        }
-    }
-    fetch_deb_get_to_temp(name, repo_name, config, tmp_dir)
-}
-
-fn fetch_deb_get_to_temp(
-    name: &str,
-    _repo_name: &str,
-    _config: &RepoConfig,
-    _tmp_dir: &str,
-) -> SpmResult<FetchedPackage> {
-    Err(SpmError::package_not_found(format!(
-        "Package '{name}' not found in deb repositories via HTTP fetch"
-    )))
-}
-
-fn fetch_deb_http_to_temp(
-    name: &str,
-    repo_name: &str,
-    config: &RepoConfig,
-    tmp_dir: &str,
-) -> SpmResult<FetchedPackage> {
-    let arches = [host_arch()];
-    let mut version = String::new();
-    let mut filename = String::new();
-    let mut sha256 = None;
-
-    let cache_base = crate::config::paths::repos_cache_dir().join("deb").join(repo_name);
-
-    for arch in &arches {
-        if let Some(components) = &config.components {
-            for component in components {
-                let cache_name = format!("Packages-{}-{}-{}",
-                    config.codename.as_deref().unwrap_or("unknown"),
-                    component,
-                    arch,
-                );
-                let cache_path = cache_base.join(&cache_name);
-                if !cache_path.exists() {
-                    tracing::debug!("fetch_apt_http: cache file not found: {:?}", cache_path);
-                    continue;
-                }
-                tracing::debug!("fetch_apt_http: reading cache file: {:?}", cache_path);
-                if let Ok(text) = fs::read_to_string(&cache_path) {
-                    tracing::debug!("fetch_apt_http: read {} bytes, looking for '{}'", text.len(), name);
-                    if let Some(entry) = parse_deb822_entry(&text, name) {
-                        if let Some(v) = entry.get("Version") {
-                            version = v.clone();
-                        }
-                        if let Some(f) = entry.get("Filename") {
-                            filename = f.clone();
-                        }
-                        if let Some(sha_field) = entry.get("SHA256") {
-                            for line in sha_field.lines() {
-                                let parts: Vec<&str> = line.split_whitespace().collect();
-                                if parts.len() >= 3 && *parts[2] == *filename {
-                                    sha256 = Some(parts[0].to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        if !version.is_empty() && !filename.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            }
-            if !filename.is_empty() {
-                break;
-            }
-        }
-    }
-
-    if version.is_empty() || filename.is_empty() {
-        return Err(SpmError::package_not_found(format!(
-            "Package '{name}' not found in cached apt repository '{}'. Try 'spm update' first.",
-            repo_name,
-        )));
-    }
-
-    let deb_url = if let Some(mirrors) = &config.mirrors {
-        let base = mirrors[0].trim_end_matches('/');
-        format!("{base}/{filename}")
-    } else {
-        return Err(SpmError::config(format!(
-            "No mirrors configured for apt repo '{}'", repo_name
-        )));
-    };
-
-    let cache_dir = paths::archives_dir();
-    fs::create_dir_all(&cache_dir)?;
-
-    let deb_filename = Path::new(&filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    let deb_path = cache_dir.join(deb_filename);
-
-    crate::output::step_info(format!("Downloading '{name}' from {deb_url}"));
-    let _total = crate::package::fetch::download::retry_download_resumable(
-        &deb_url, &deb_path, name,
-    )?;
-
-    let body = fs::read(&deb_path)?;
-
-    if let Some(ref expected) = sha256 {
-        let actual = crate::util::hash::sha256_hex(&body);
-
-        if actual != *expected {
-            return Err(SpmError::other(format!(
-                "SHA256 mismatch for '{name}': expected {expected}, got {actual}"
-            )));
-        }
-        tracing::debug!("SHA256 verified for '{}'", name);
-    }
-
-    let extracted_dir = format!("{}/root", tmp_dir);
-    super::deb::extract_deb(&deb_path.to_string_lossy(), &extracted_dir)?;
-
-    let scripts_dir = format!("{}/scripts", tmp_dir);
-    let scripts = super::scripts::extract_deb_scripts(&deb_path.to_string_lossy(), &scripts_dir)?;
-
-    Ok(FetchedPackage {
-        extracted_dir,
-        files: Vec::new(),
-        manifest: Manifest {
-            name: name.to_string(),
-            version: version.clone(),
-            ..Manifest::default()
-        },
-        pkg: InstalledPackage {
-            name: name.to_string(),
-            version,
-            format: PackageFormat::Deb,
-            install_type: InstallType::Native,
-            manifest: None,
-            install_date: Utc::now().to_rfc3339(),
-            source_repo: Some(format!("deb-http:{}", repo_name)),
-            store_hash: None,
-            origin: InstallOrigin::Spm,
-        },
-        conflicting_packages: Vec::new(),
-        scripts,
-        elf_needed: Vec::new(),
-        _tmp_dir: None,
-    })
+    fetch_candidate_to_temp(
+        &select_repository_candidate(name, repo_name, config)?,
+        config,
+        tmp_dir,
+    )
 }
 
 fn parse_deb822_entry(text: &str, name: &str) -> Option<HashMap<String, String>> {
@@ -409,7 +337,10 @@ fn parse_deb822_entry(text: &str, name: &str) -> Option<HashMap<String, String>>
 
     for line in text.lines() {
         if line.is_empty() {
-            if entry.get("Package").is_some_and(|s: &String| s.eq_ignore_ascii_case(name)) {
+            if entry
+                .get("Package")
+                .is_some_and(|s: &String| s.eq_ignore_ascii_case(name))
+            {
                 if !current_key.is_empty() {
                     entry.insert(current_key.clone(), current_value.trim().to_string());
                 }
@@ -436,7 +367,10 @@ fn parse_deb822_entry(text: &str, name: &str) -> Option<HashMap<String, String>>
     if !current_key.is_empty() {
         entry.insert(current_key, current_value.trim().to_string());
     }
-    if entry.get("Package").is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+    if entry
+        .get("Package")
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    {
         return Some(entry);
     }
 
@@ -449,65 +383,11 @@ pub(crate) fn fetch_rpm_to_temp(
     config: &RepoConfig,
     tmp_dir: &str,
 ) -> SpmResult<FetchedPackage> {
-    if let Some(url) = &config.url {
-        let mirror = url.trim_end_matches('/');
-        match rpm::fetch_rpm_package(name, None, mirror) {
-            Ok(rpm_bytes) => {
-                let archive_name = format!("{}.rpm", name);
-                let rpm_path = std::path::Path::new(tmp_dir).join(&archive_name);
-                std::fs::write(&rpm_path, &rpm_bytes)?;
-
-                let extracted_dir = format!("{}/root", tmp_dir);
-                super::rpm::extract_rpm(
-                    &rpm_path.to_string_lossy(),
-                    &extracted_dir,
-                )?;
-
-                let version =
-                    match super::rpm::parse_rpm_header(&rpm_path.to_string_lossy()) {
-                        Ok(info) => info.version,
-                        Err(_) => "unknown".into(),
-                    };
-
-                let scripts = super::scripts::extract_rpm_scripts(&rpm_path.to_string_lossy())?;
-
-                return Ok(FetchedPackage {
-                    extracted_dir,
-                    files: Vec::new(),
-                    manifest: Manifest {
-                        name: name.to_string(),
-                        version: version.clone(),
-                        ..Manifest::default()
-                    },
-                    pkg: InstalledPackage {
-                        name: name.to_string(),
-                        version,
-                        format: PackageFormat::Rpm,
-                        install_type: InstallType::Native,
-                        manifest: None,
-                        install_date: Utc::now().to_rfc3339(),
-                        source_repo: Some(format!("rpm-http:{}", repo_name)),
-                        store_hash: None,
-                        origin: InstallOrigin::Spm,
-                    },
-                    conflicting_packages: Vec::new(),
-                    scripts,
-                    elf_needed: Vec::new(),
-                    _tmp_dir: None,
-                });
-            }
-            Err(e) => {
-                return Err(SpmError::package_not_found(format!(
-                    "Package '{name}' not found in dnf repository '{}': {}",
-                    repo_name, e
-                )));
-            }
-        }
-    }
-
-    Err(SpmError::config(format!(
-        "Rpm repo '{}' has no URL configured", repo_name
-    )))
+    fetch_candidate_to_temp(
+        &select_repository_candidate(name, repo_name, config)?,
+        config,
+        tmp_dir,
+    )
 }
 
 fn find_rpm_in_dir(dir: &Path, name: &str) -> Option<String> {
@@ -526,85 +406,117 @@ fn find_rpm_in_dir(dir: &Path, name: &str) -> Option<String> {
 }
 pub(crate) fn fetch_native_to_temp(
     name: &str,
-    _repo_name: &str,
+    repo_name: &str,
     config: &RepoConfig,
     tmp_dir: &str,
 ) -> SpmResult<FetchedPackage> {
-    let url = config.url.as_ref()
-        .ok_or_else(|| SpmError::config(format!("Native repository {_repo_name} has no URL configured")))?;
-
-    let download_url = format!("{}/{}.sam", url.trim_end_matches('/'), name);
-    let cache_dir = paths::archives_dir();
-    fs::create_dir_all(&cache_dir)?;
-    let sam_path = cache_dir.join(format!("{name}.sam"));
-
-    tracing::debug!("Downloading SAM from {download_url}");
-    download::retry_download_resumable(&download_url, &sam_path, name)?;
-
-    let metadata = fs::metadata(&sam_path)?;
-    tracing::debug!("Downloaded {} bytes", metadata.len());
-
-    tracing::debug!("Extracting SAM from {}", sam_path.display());
-    let (manifest, _extracted) = super::sam::extract_sam(&sam_path.to_string_lossy(), tmp_dir)?;
-    tracing::debug!("Extracted SAM: {} {}", manifest.name, manifest.version);
-
-    match verify_manifest_signature(&manifest)? {
-        SignatureStatus::Valid => {
-            tracing::debug!("Signature verified for {} (key: {:?})", manifest.name, manifest.signature.as_ref().map(|s| &s.key_id));
-        }
-        SignatureStatus::NoKey(ref kid) => {
-            if std::env::var("SPM_UNSAFE").as_deref() == Ok("1") {
-                tracing::warn!("SPM_UNSAFE=1: bypassing signature check for key '{}'", kid);
-            } else {
-                return Err(SpmError::other(format!(
-                    "Package '{}' is signed with key '{}' which is not in trusted keys store. \
-                     Set SPM_UNSAFE=1 or import the key to bypass.",
-                    manifest.name, kid,
-                )));
-            }
-        }
-        SignatureStatus::NotSigned => {
-            tracing::debug!("Package '{}' is not signed.", manifest.name);
-        }
-    }
-
-    let scripts_dir = format!("{}/scripts", tmp_dir);
-    let scripts = super::scripts::extract_sam_scripts(&sam_path.to_string_lossy(), &scripts_dir)?;
-
-    Ok(FetchedPackage {
-        extracted_dir: tmp_dir.to_string(),
-        files: Vec::new(),
-        manifest: manifest.clone(),
-        pkg: InstalledPackage {
-            name: name.to_string(),
-            version: manifest.version.clone(),
-            format: PackageFormat::Sam,
-            install_type: InstallType::Native,
-            manifest: Some(serde_json::to_string(&manifest)?),
-            install_date: Utc::now().to_rfc3339(),
-            source_repo: Some("native".to_string()),
-            store_hash: None,
-            origin: InstallOrigin::Spm,
-        },
-        conflicting_packages: Vec::new(),
-        scripts,
-        elf_needed: Vec::new(),
-        _tmp_dir: None,
-    })
+    fetch_candidate_to_temp(
+        &select_repository_candidate(name, repo_name, config)?,
+        config,
+        tmp_dir,
+    )
 }
 
-pub(crate) fn fetch_local_to_temp(path_str: &str, tmp_dir: &str) -> SpmResult<FetchedPackage> {
-    let path = Path::new(path_str);
-    if !path.exists() {
-        return Err(SpmError::invalid_format(format!("File not found: {}", path.display())));
+pub(crate) fn fetch_local_to_temp(
+    path_str: &str,
+    tmp_dir: &str,
+    unsigned_sha256: Option<&str>,
+    host_consent: Option<super::compatibility::host::HostScriptConsent>,
+) -> SpmResult<FetchedPackage> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let original = Path::new(path_str);
+    if !original.is_absolute() {
+        return Err(SpmError::invalid_format(
+            "Local archives require an absolute client-resolved path",
+        ));
     }
-
-    let extension = path.extension()
+    let extension = original
+        .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
+    if unsigned_sha256.is_some() && !matches!(extension.as_str(), "deb" | "rpm") {
+        return Err(SpmError::invalid_format(
+            "Unsigned consent is only valid for local DEB/RPM archives",
+        ));
+    }
+    // Snapshot first: verification, extraction and user consent all refer to the
+    // same bytes, even if the user-owned download is replaced during installation.
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(original)?;
+    if !input.metadata()?.is_file() {
+        return Err(SpmError::invalid_format(
+            "Local archive must be a regular file",
+        ));
+    }
+    let snapshot_dir = tempfile::tempdir()?;
+    let snapshot = snapshot_dir.path().join(format!("local-input.{extension}"));
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&snapshot)?;
+    let maximum = 4 * 1024 * 1024 * 1024u64;
+    if std::io::copy(
+        &mut std::io::Read::by_ref(&mut input).take(maximum + 1),
+        &mut output,
+    )? > maximum
+    {
+        return Err(SpmError::invalid_format("Local archive exceeds 4 GiB"));
+    }
+    output.flush()?;
+    let actual = crate::util::hash::sha256_reader(&mut fs::File::open(&snapshot)?)?;
+    if let Some(expected) = unsigned_sha256 {
+        validate_local_consent(expected, &actual)?;
+    }
+    let path = snapshot.as_path();
 
-    match extension.as_str() {
+    if matches!(extension.as_str(), "deb" | "rpm") {
+        let signature_path = format!("{}.asc", original.display());
+        let signature = (|| -> std::io::Result<Vec<u8>> {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&signature_path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other(
+                    "Detached signature must be a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::by_ref(&mut file)
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(std::io::Error::other("Detached signature exceeds 1 MiB"));
+            }
+            Ok(bytes)
+        })();
+        match signature {
+            Ok(signature) => {
+                let keys = verify::trusted_repository_keys()?;
+                let refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+                verify::verify_detached(&fs::read(path)?, &signature, &refs)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if extension == "rpm" {
+                    verify::verify_local_rpm(path, unsigned_sha256.is_some())?;
+                } else if unsigned_sha256.is_none() {
+                    return Err(SpmError::invalid_format("Local DEB requires a trusted detached <archive>.asc signature; use an authenticated repository or explicitly review --allow-unsigned-local"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if unsigned_sha256.is_some() {
+        crate::output::step_warn(format!("Local archive authentication exception: SHA-256 {actual}; this exception does not authorize unsupported scripts"));
+    }
+
+    let mut fetched = match extension.as_str() {
         "deb" => fetch_local_deb_to_temp(path, tmp_dir),
         "rpm" => fetch_local_rpm_to_temp(path, tmp_dir),
         "sam" => fetch_local_sam_to_temp(path, tmp_dir),
@@ -612,20 +524,48 @@ pub(crate) fn fetch_local_to_temp(path_str: &str, tmp_dir: &str) -> SpmResult<Fe
             "Unsupported package format: .{}. Supported formats: .deb, .rpm, .sam",
             extension
         ))),
+    }?;
+    if let Some(consent) = host_consent {
+        if extension == "deb" {
+            super::deb::validate_host_predepends(&path.to_string_lossy())?;
+        }
+        fetched.host_scripts = Some(super::compatibility::host::authorize(
+            consent, &actual, &fetched,
+        )?);
+        super::compatibility::host::preflight(&fetched)?;
+    } else {
+        super::scripts::ensure_engine_independent(&fetched.scripts)?;
     }
+    crate::package::compatibility::preflight_manifest(&fetched.pkg.name, &fetched.manifest)?;
+    fetched.elf_needed = elf_scan::scan_elf_needed(&fetched.extracted_dir)?;
+    Ok(fetched)
+}
+
+fn validate_local_consent(expected: &str, actual: &str) -> SpmResult<()> {
+    if expected.len() != 64
+        || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        || expected != actual
+    {
+        return Err(SpmError::invalid_format("Local archive changed or consent digest is invalid; review and authorize the current file again"));
+    }
+    Ok(())
 }
 
 fn fetch_local_deb_to_temp(deb_path: &Path, tmp_dir: &str) -> SpmResult<FetchedPackage> {
+    fetch_local_deb_mode(deb_path, tmp_dir, crate::package::extract::ExtractionMode::Host)
+}
+fn fetch_local_deb_mode(deb_path: &Path, tmp_dir: &str, mode: crate::package::extract::ExtractionMode) -> SpmResult<FetchedPackage> {
     let path_str = deb_path.to_string_lossy();
     let pkg_info = super::deb::parse_deb_control(&path_str)?;
 
     let extracted_dir = format!("{}/root", tmp_dir);
-    super::deb::extract_deb(&path_str, &extracted_dir)?;
+    crate::package::extract::deb::extract_deb_mode(&fs::read(deb_path)?, Path::new(&extracted_dir), mode)?;
 
     let scripts_dir = format!("{}/scripts", tmp_dir);
     let scripts = super::scripts::extract_deb_scripts(&path_str, &scripts_dir)?;
 
-    let filename = deb_path.file_name()
+    let filename = deb_path
+        .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&path_str);
 
@@ -635,6 +575,14 @@ fn fetch_local_deb_to_temp(deb_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
         manifest: Manifest {
             name: pkg_info.name.clone(),
             version: pkg_info.version.clone(),
+            architecture: pkg_info.architecture,
+            dependencies: pkg_info.dependencies,
+            maintainer: pkg_info.maintainer,
+            description: pkg_info.description,
+            conflicts: pkg_info.conflicts,
+            provides: pkg_info.provides,
+            recommends: pkg_info.recommends,
+            install_size: pkg_info.install_size,
             ..Manifest::default()
         },
         pkg: InstalledPackage {
@@ -651,11 +599,15 @@ fn fetch_local_deb_to_temp(deb_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
         conflicting_packages: Vec::new(),
         scripts,
         elf_needed: Vec::new(),
+        host_scripts: None,
         _tmp_dir: None,
     })
 }
 
 fn fetch_local_rpm_to_temp(rpm_path: &Path, tmp_dir: &str) -> SpmResult<FetchedPackage> {
+    fetch_local_rpm_mode(rpm_path, tmp_dir, crate::package::extract::ExtractionMode::Host)
+}
+fn fetch_local_rpm_mode(rpm_path: &Path, tmp_dir: &str, mode: crate::package::extract::ExtractionMode) -> SpmResult<FetchedPackage> {
     let path_str = rpm_path.to_string_lossy();
     let pkg_info = super::rpm::parse_rpm_header(&path_str)?;
 
@@ -663,11 +615,12 @@ fn fetch_local_rpm_to_temp(rpm_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
     fs::create_dir_all(&extracted_dir)?;
 
     // Pure Rust RPM extraction
-    super::rpm::extract_rpm(&path_str, &extracted_dir)?;
+    crate::package::extract::rpm::extract_rpm_mode(&fs::read(rpm_path)?, Path::new(&extracted_dir), mode)?;
 
     let scripts = super::scripts::extract_rpm_scripts(&path_str)?;
 
-    let filename = rpm_path.file_name()
+    let filename = rpm_path
+        .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&path_str);
 
@@ -677,6 +630,14 @@ fn fetch_local_rpm_to_temp(rpm_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
         manifest: Manifest {
             name: pkg_info.name.clone(),
             version: pkg_info.version.clone(),
+            architecture: pkg_info.architecture,
+            dependencies: pkg_info.dependencies,
+            maintainer: pkg_info.maintainer,
+            description: pkg_info.description,
+            conflicts: pkg_info.conflicts,
+            provides: pkg_info.provides,
+            recommends: pkg_info.recommends,
+            install_size: pkg_info.install_size,
             ..Manifest::default()
         },
         pkg: InstalledPackage {
@@ -693,18 +654,24 @@ fn fetch_local_rpm_to_temp(rpm_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
         conflicting_packages: Vec::new(),
         scripts,
         elf_needed: Vec::new(),
+        host_scripts: None,
         _tmp_dir: None,
     })
 }
 
 fn fetch_local_sam_to_temp(sam_path: &Path, tmp_dir: &str) -> SpmResult<FetchedPackage> {
+    fetch_local_sam_mode(sam_path, tmp_dir, crate::package::extract::ExtractionMode::Host)
+}
+fn fetch_local_sam_mode(sam_path: &Path, tmp_dir: &str, mode: crate::package::extract::ExtractionMode) -> SpmResult<FetchedPackage> {
     let path_str = sam_path.to_string_lossy();
-    let (manifest, _extracted_files) = super::sam::extract_sam(&path_str, tmp_dir)?;
+    super::sam::verify_archive(&path_str)?;
+    let (manifest, _extracted_files) = super::sam::extract_sam_mode(&path_str, tmp_dir, mode)?;
 
     let scripts_dir = format!("{}/scripts", tmp_dir);
     let scripts = super::scripts::extract_sam_scripts(&path_str, &scripts_dir)?;
 
-    let filename = sam_path.file_name()
+    let filename = sam_path
+        .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&path_str);
 
@@ -726,6 +693,7 @@ fn fetch_local_sam_to_temp(sam_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
         conflicting_packages: Vec::new(),
         scripts,
         elf_needed: Vec::new(),
+        host_scripts: None,
         _tmp_dir: None,
     })
 }
@@ -733,6 +701,166 @@ fn fetch_local_sam_to_temp(sam_path: &Path, tmp_dir: &str) -> SpmResult<FetchedP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unsigned_fixture(directory: &Path, script: Option<&str>) -> std::path::PathBuf {
+        let mut control = tar::Builder::new(Vec::new());
+        let text=b"Package: local-consent-fixture\nVersion: 1\nArchitecture: all\nDescription: fixture\n";
+        for (name, data) in std::iter::once(("control", text.as_slice()))
+            .chain(script.map(|text| ("postinst", text.as_bytes())))
+        {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            control.append_data(&mut header, name, data).unwrap();
+        }
+        let control = control.into_inner().unwrap();
+        let data = tar::Builder::new(Vec::new()).into_inner().unwrap();
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, bytes) in [
+            ("debian-binary", b"2.0\n".as_slice()),
+            ("control.tar", control.as_slice()),
+            ("data.tar", data.as_slice()),
+        ] {
+            archive.extend_from_slice(
+                format!(
+                    "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    0,
+                    0,
+                    0,
+                    "100644",
+                    bytes.len()
+                )
+                .as_bytes(),
+            );
+            archive.extend_from_slice(bytes);
+            if bytes.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        }
+        let path = directory.join("fixture.deb");
+        fs::write(&path, archive).unwrap();
+        path
+    }
+    fn consent_fetch(path: &Path, digest: Option<&str>) -> SpmResult<FetchedPackage> {
+        let temp = tempfile::tempdir().unwrap();
+        fetch_local_to_temp(
+            &path.to_string_lossy(),
+            &temp.path().to_string_lossy(),
+            digest,
+            None,
+        )
+    }
+    #[test]
+    fn missing_local_signature_requires_exact_digest_but_existing_bad_signature_still_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = unsigned_fixture(temp.path(), None);
+        assert!(consent_fetch(&archive, None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("trusted detached"));
+        let digest =
+            crate::util::hash::sha256_reader(&mut fs::File::open(&archive).unwrap()).unwrap();
+        assert!(consent_fetch(&archive, Some(&digest)).is_ok());
+        fs::write(
+            format!("{}.asc", archive.display()),
+            b"not an OpenPGP signature",
+        )
+        .unwrap();
+        assert!(consent_fetch(&archive, Some(&digest)).is_err());
+    }
+    #[test]
+    fn unsigned_consent_cannot_authorize_changed_bytes_scripts_or_sam() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = unsigned_fixture(temp.path(), Some("#!/bin/sh\nprintf not-native\n"));
+        let digest =
+            crate::util::hash::sha256_reader(&mut fs::File::open(&archive).unwrap()).unwrap();
+        let error = consent_fetch(&archive, Some(&digest))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("Unsupported native script"), "{error}");
+        assert!(consent_fetch(&archive, Some(&"0".repeat(64)))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("changed"));
+        let sam = temp.path().join("fixture.sam");
+        fs::write(&sam, b"not a signed SAM").unwrap();
+        assert!(consent_fetch(&sam, Some(&digest))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("only valid for local DEB/RPM"));
+    }
+    #[test]
+    fn daemon_local_snapshot_rejects_relative_paths_symlinks_and_fifos() {
+        assert!(consent_fetch(Path::new("./missing.deb"), None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("absolute"));
+        let temp = tempfile::tempdir().unwrap();
+        let archive = unsigned_fixture(temp.path(), None);
+        let link = temp.path().join("link.deb");
+        std::os::unix::fs::symlink(&archive, &link).unwrap();
+        assert!(consent_fetch(&link, None).is_err());
+        let fifo = temp.path().join("fifo.deb");
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        assert!(consent_fetch(&fifo, None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("regular file"));
+    }
+
+    #[test]
+    fn local_deb_preserves_declared_non_elf_dependencies() {
+        use std::io::Write;
+        let control = b"Package: fixture\nVersion: 1\nArchitecture: all\nDepends: absent-helper (>= 2)\nDescription: fixture\n";
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(control.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "control", &control[..])
+            .unwrap();
+        let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        compressed.write_all(&tar.into_inner().unwrap()).unwrap();
+        let control = compressed.finish().unwrap();
+        let data = tar::Builder::new(Vec::new()).into_inner().unwrap();
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, bytes) in [
+            ("debian-binary", b"2.0\n".as_slice()),
+            ("control.tar.gz", control.as_slice()),
+            ("data.tar", data.as_slice()),
+        ] {
+            archive.extend_from_slice(
+                format!(
+                    "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    0,
+                    0,
+                    0,
+                    "100644",
+                    bytes.len()
+                )
+                .as_bytes(),
+            );
+            archive.extend_from_slice(bytes);
+            if bytes.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.deb");
+        fs::write(&path, archive).unwrap();
+        let fetched =
+            fetch_local_deb_to_temp(&path, dir.path().join("extracted").to_str().unwrap()).unwrap();
+        assert_eq!(fetched.manifest.dependencies[0].name, "absent-helper");
+        assert_eq!(fetched.manifest.architecture, "all");
+    }
 
     #[test]
     fn test_parse_deb822_entry_simple() {
@@ -763,7 +891,8 @@ mod tests {
 
     #[test]
     fn test_parse_deb822_entry_multiline_value() {
-        let text = "Package: nginx\nDescription: A high-performance web\n server and reverse proxy\n\n";
+        let text =
+            "Package: nginx\nDescription: A high-performance web\n server and reverse proxy\n\n";
         let result = parse_deb822_entry(text, "nginx");
         assert!(result.is_some());
         let map = result.unwrap();
@@ -795,8 +924,12 @@ mod tests {
     #[test]
     fn test_collect_conflicting_packages_no_replace() {
         let conflicts = [
-            PackageConflict { owner: "old-pkg".into() },
-            PackageConflict { owner: "other-pkg".into() },
+            PackageConflict {
+                owner: "old-pkg".into(),
+            },
+            PackageConflict {
+                owner: "other-pkg".into(),
+            },
         ];
         let result = collect_conflicting_packages(&conflicts, false, "new-pkg");
         assert_eq!(result.len(), 2);
@@ -806,28 +939,32 @@ mod tests {
 
     #[test]
     fn test_collect_conflicting_packages_with_replace_skips_self() {
-        let conflicts = [
-            PackageConflict { owner: "self-pkg".into() },
-        ];
+        let conflicts = [PackageConflict {
+            owner: "self-pkg".into(),
+        }];
         let result = collect_conflicting_packages(&conflicts, true, "self-pkg");
         assert!(result.is_empty(), "replace=true should skip self-conflict");
     }
 
     #[test]
     fn test_collect_conflicting_packages_with_replace_includes_others() {
-        let conflicts = [
-            PackageConflict { owner: "other-pkg".into() },
-        ];
+        let conflicts = [PackageConflict {
+            owner: "other-pkg".into(),
+        }];
         let result = collect_conflicting_packages(&conflicts, true, "new-pkg");
-        assert_eq!(result.len(), 1, "replace=true should still include other packages");
+        assert_eq!(
+            result.len(),
+            1,
+            "replace=true should still include other packages"
+        );
         assert!(result.contains(&"other-pkg".to_string()));
     }
 
     #[test]
     fn test_collect_conflicting_packages_self_conflict_without_replace() {
-        let conflicts = [
-            PackageConflict { owner: "self-pkg".into() },
-        ];
+        let conflicts = [PackageConflict {
+            owner: "self-pkg".into(),
+        }];
         let result = collect_conflicting_packages(&conflicts, false, "self-pkg");
         assert_eq!(result.len(), 1, "should include self when replace=false");
     }
@@ -835,8 +972,12 @@ mod tests {
     #[test]
     fn test_collect_conflicting_packages_dedup() {
         let conflicts = [
-            PackageConflict { owner: "pkg-a".into() },
-            PackageConflict { owner: "pkg-a".into() },
+            PackageConflict {
+                owner: "pkg-a".into(),
+            },
+            PackageConflict {
+                owner: "pkg-a".into(),
+            },
         ];
         let result = collect_conflicting_packages(&conflicts, true, "new-pkg");
         assert_eq!(result.len(), 1, "should deduplicate");

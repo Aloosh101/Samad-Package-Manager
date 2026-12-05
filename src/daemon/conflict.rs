@@ -8,6 +8,12 @@ use crate::error::SpmResult;
 
 pub struct DaemonConflictHandler;
 
+impl Default for DaemonConflictHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DaemonConflictHandler {
     pub fn new() -> Self {
         Self
@@ -19,9 +25,8 @@ impl DaemonConflictHandler {
         files: &[String],
     ) -> SpmResult<Vec<ConflictEntry>> {
         let file_set: HashSet<String> = files.iter().cloned().collect();
-        let conflicts = db::with_read_lock(|conn| {
-            db::conflict::detect_file_conflicts(conn, &file_set, &[])
-        })?;
+        let conflicts =
+            db::with_read_lock(|conn| db::conflict::detect_file_conflicts(conn, &file_set, &[]))?;
 
         let mut entries = Vec::new();
         for (pkg, file_list) in conflicts {

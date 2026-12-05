@@ -5,89 +5,151 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use ed25519_dalek::Verifier;
 
 use crate::config::paths;
 use crate::error::{SpmError, SpmResult};
 use base64::Engine;
 
 use crate::types::Manifest;
-#[allow(unused_imports)]
-use crate::types::PackageSignature;
 
-pub(crate) enum SignatureStatus {
-    NotSigned,
-    NoKey(String),
-    Valid,
+/// The v1 signature covers canonical manifest JSON and the complete compressed tail,
+/// including the optional scripts frame. Legacy manifest-only signatures are rejected.
+pub(crate) const SAM_SIGNATURE_ALGORITHM: &str = "ed25519-sam-v1";
+
+fn signature_message(manifest: &Manifest, payload: &[u8]) -> SpmResult<Vec<u8>> {
+    let mut unsigned = manifest.clone();
+    unsigned.signature = None;
+    let mut message = b"SPM-SAM-SIGNATURE-v1\0".to_vec();
+    let json = serde_json::to_vec(&unsigned)?;
+    message.extend_from_slice(&(json.len() as u64).to_le_bytes());
+    message.extend_from_slice(&json);
+    message.extend_from_slice(crate::util::hash::sha256_hex(payload).as_bytes());
+    Ok(message)
 }
 
-pub(crate) fn verify_manifest_signature(manifest: &Manifest) -> SpmResult<SignatureStatus> {
-    let sig = match &manifest.signature {
-        Some(s) => s,
-        None => return Ok(SignatureStatus::NotSigned),
+pub(crate) fn sign_sam(manifest: &mut Manifest, payload: &[u8], key_path: &str) -> SpmResult<()> {
+    use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
+    let bytes = fs::read(key_path)?;
+    let key = if bytes.len() == 32 {
+        let seed: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| SpmError::invalid_format("Invalid signing seed"))?;
+        SigningKey::from_bytes(&seed)
+    } else {
+        let pem = std::str::from_utf8(&bytes).map_err(|_| {
+            SpmError::invalid_format("Signing key must be a 32-byte seed or PKCS#8 PEM")
+        })?;
+        SigningKey::from_pkcs8_pem(pem)
+            .map_err(|e| SpmError::invalid_format(format!("Invalid signing key: {e}")))?
     };
+    let signature = key.sign(&signature_message(manifest, payload)?);
+    manifest.signature = Some(crate::types::PackageSignature {
+        algorithm: SAM_SIGNATURE_ALGORITHM.into(),
+        key_id: crate::util::hash::sha256_hex(key.verifying_key().as_bytes()),
+        value: base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+    });
+    Ok(())
+}
 
-    let key_path = paths::trusted_keys_dir().join(format!("{}.pub", sig.key_id));
-    if !key_path.exists() {
-        return Ok(SignatureStatus::NoKey(sig.key_id.clone()));
+/// Repository index uses a separate domain from package envelopes.
+pub(crate) fn sign_repository_index(
+    data: &[u8],
+    key_path: &str,
+) -> SpmResult<crate::types::PackageSignature> {
+    let mut manifest = Manifest::default();
+    let mut message = b"SPM-REPOSITORY-INDEX-v1\0".to_vec();
+    message.extend_from_slice(data);
+    sign_sam(&mut manifest, &message, key_path)?;
+    manifest
+        .signature
+        .ok_or_else(|| SpmError::invalid_format("Missing generated signature"))
+}
+
+pub(crate) fn verify_repository_index(
+    data: &[u8],
+    signature: &crate::types::PackageSignature,
+) -> SpmResult<()> {
+    let manifest = Manifest {
+        signature: Some(signature.clone()),
+        ..Manifest::default()
+    };
+    let mut message = b"SPM-REPOSITORY-INDEX-v1\0".to_vec();
+    message.extend_from_slice(data);
+    verify_sam_with_policy(&manifest, &message, false, &paths::trusted_keys_dir())
+}
+
+pub(crate) fn verify_sam(manifest: &Manifest, payload: &[u8]) -> SpmResult<()> {
+    verify_sam_with_policy(
+        manifest,
+        payload,
+        std::env::var("SPM_UNSAFE").as_deref() == Ok("1"),
+        &paths::trusted_keys_dir(),
+    )
+}
+
+fn verify_sam_with_policy(
+    manifest: &Manifest,
+    payload: &[u8],
+    unsafe_policy: bool,
+    trusted_dir: &std::path::Path,
+) -> SpmResult<()> {
+    if manifest.signature.is_none() && unsafe_policy {
+        return Ok(());
     }
-
-    let key_bytes = fs::read(&key_path)?;
-    let key_arr: [u8; 32] = key_bytes.as_slice().try_into()
-        .map_err(|_| SpmError::invalid_format(format!(
-            "Trusted key '{}' has invalid length (expected 32 bytes, got {})",
-            sig.key_id, key_bytes.len(),
-        )))?;
-    let verifying_key = VerifyingKey::from_bytes(&key_arr)
-        .map_err(|e| SpmError::invalid_format(format!("Invalid Ed25519 key '{}': {e}", sig.key_id)))?;
-
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig.value.as_bytes())
-        .map_err(|e| SpmError::invalid_format(format!("Invalid base64 signature: {e}")))?;
-    let signature = Signature::from_slice(&sig_bytes)
-        .map_err(|e| SpmError::invalid_format(format!("Invalid signature bytes: {e}")))?;
-
-    let message = serialize_manifest_for_verification(manifest)?;
-
-    verifying_key.verify(&message, &signature)
-        .map(|_| Ok(SignatureStatus::Valid))
-        .unwrap_or_else(|e| Err(SpmError::other(format!("Signature verification failed for key '{}': {e}", sig.key_id))))
+    let sig = manifest.signature.as_ref().ok_or_else(|| SpmError::invalid_format("Unsigned SAM package; import a trusted key and use a signed package (SPM_UNSAFE=1 explicitly bypasses authentication)"))?;
+    if sig.algorithm != SAM_SIGNATURE_ALGORITHM
+        || sig.key_id.len() != 64
+        || !sig.key_id.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(SpmError::invalid_format(
+            "Unsupported signature algorithm or malformed key ID",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&sig.value)
+        .map_err(|e| SpmError::invalid_format(format!("Invalid signature encoding: {e}")))?;
+    let signature = Signature::from_slice(&bytes)
+        .map_err(|e| SpmError::invalid_format(format!("Invalid signature: {e}")))?;
+    let key_path = trusted_dir.join(format!("{}.pub", sig.key_id));
+    if !key_path.exists() && unsafe_policy {
+        return Ok(());
+    }
+    let bytes = fs::read(key_path).map_err(|e| {
+        SpmError::invalid_format(format!("Cannot read trusted key '{}': {e}", sig.key_id))
+    })?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| SpmError::invalid_format("Trusted Ed25519 key must contain 32 raw bytes"))?;
+    if crate::util::hash::sha256_hex(&arr) != sig.key_id {
+        return Err(SpmError::invalid_format("Trusted key fingerprint mismatch"));
+    }
+    let key = VerifyingKey::from_bytes(&arr)
+        .map_err(|e| SpmError::invalid_format(format!("Invalid public key: {e}")))?;
+    key.verify_strict(&signature_message(manifest, payload)?, &signature)
+        .map_err(|e| SpmError::invalid_format(format!("SAM authentication failed: {e}")))
 }
 
-fn serialize_manifest_for_verification(manifest: &Manifest) -> SpmResult<Vec<u8>> {
-    let m = Manifest {
-        name: manifest.name.clone(),
-        version: manifest.version.clone(),
-        architecture: manifest.architecture.clone(),
-        maintainer: manifest.maintainer.clone(),
-        description: manifest.description.clone(),
-        dependencies: manifest.dependencies.clone(),
-        conflicts: manifest.conflicts.clone(),
-        provides: manifest.provides.clone(),
-        recommends: manifest.recommends.clone(),
-        install_size: manifest.install_size,
-        format_version: manifest.format_version,
-        source: manifest.source.clone(),
-        ai_metadata: manifest.ai_metadata.clone(),
-        signature: None,
-        systemd_units: manifest.systemd_units.clone(),
-        sysusers: manifest.sysusers.clone(),
-        tmpfiles: manifest.tmpfiles.clone(),
-        triggers: manifest.triggers.clone(),
-        obsoletes: manifest.obsoletes.clone(),
-        conffiles: manifest.conffiles.clone(),
-    };
-    Ok(serde_json::to_vec(&m)?)
-}
-
-pub(crate) fn prompt_before_install(packages: &[&str], deps: &[&str], skip_prompt: bool) -> SpmResult<bool> {
+pub(crate) fn prompt_before_install(
+    packages: &[&str],
+    deps: &[&str],
+    skip_prompt: bool,
+) -> SpmResult<bool> {
     if skip_prompt || !std::io::stdout().is_terminal() {
         return Ok(true);
     }
 
-    eprintln!("\n  {} Packages to install:", crate::output::bold("Packages:"));
+    eprintln!(
+        "\n  {} Packages to install:",
+        crate::output::bold("Packages:")
+    );
     for pkg in packages {
-        eprintln!("    {} {}", crate::output::cyan("⬇"), crate::output::bold(pkg));
+        eprintln!(
+            "    {} {}",
+            crate::output::cyan("⬇"),
+            crate::output::bold(pkg)
+        );
     }
     for dep in deps {
         if !packages.contains(dep) {
@@ -109,28 +171,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_serialize_manifest_no_signature() {
-        let m = Manifest {
-            name: "test".into(),
-            version: "1.0".into(),
-            signature: Some(PackageSignature {
-                algorithm: "ed25519".into(),
-                key_id: "abc".into(),
-                value: "dGVzdA==".into(),
-            }),
-            ..Manifest::default()
-        };
-        let bytes = serialize_manifest_for_verification(&m).unwrap();
-        let restored: Manifest = serde_json::from_slice(&bytes).unwrap();
-        assert!(restored.signature.is_none());
-        assert_eq!(restored.name, "test");
+    fn signature_binds_manifest_payload_and_scripts() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut manifest = Manifest::default();
+        let message = signature_message(&manifest, b"payload+scripts").unwrap();
+        let signature = key.sign(&message);
+        assert!(key
+            .verifying_key()
+            .verify_strict(&message, &signature)
+            .is_ok());
+        assert!(key
+            .verifying_key()
+            .verify_strict(
+                &signature_message(&manifest, b"tampered").unwrap(),
+                &signature
+            )
+            .is_err());
+        manifest.name = "changed".into();
+        assert!(key
+            .verifying_key()
+            .verify_strict(
+                &signature_message(&manifest, b"payload+scripts").unwrap(),
+                &signature
+            )
+            .is_err());
     }
 
     #[test]
-    fn test_verify_unsigned_manifest() {
-        let m = Manifest::default();
-        let status = verify_manifest_signature(&m).unwrap();
-        assert!(matches!(status, SignatureStatus::NotSigned));
+    fn signed_package_roundtrip_and_unsafe_does_not_accept_invalid_signatures() {
+        use ed25519_dalek::SigningKey;
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let private = dir.path().join("private");
+        fs::write(&private, key.to_bytes()).unwrap();
+        let id = crate::util::hash::sha256_hex(key.verifying_key().as_bytes());
+        let public = dir.path().join(format!("{id}.pub"));
+        fs::write(&public, key.verifying_key().as_bytes()).unwrap();
+        let mut manifest = Manifest::default();
+        sign_sam(
+            &mut manifest,
+            b"data-and-scripts",
+            private.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(verify_sam_with_policy(&manifest, b"data-and-scripts", false, dir.path()).is_ok());
+        assert!(verify_sam_with_policy(&manifest, b"modified-script", false, dir.path()).is_err());
+        assert!(verify_sam_with_policy(&manifest, b"modified-script", true, dir.path()).is_err());
+        manifest.signature.as_mut().unwrap().value = "malformed".into();
+        fs::remove_file(public).unwrap();
+        assert!(verify_sam_with_policy(&manifest, b"data-and-scripts", true, dir.path()).is_err());
+        manifest.signature = None;
+        assert!(verify_sam_with_policy(&manifest, b"data-and-scripts", false, dir.path()).is_err());
+        assert!(verify_sam_with_policy(&manifest, b"data-and-scripts", true, dir.path()).is_ok());
+    }
+
+    #[test]
+    fn archive_signing_binds_compressed_payload_and_scripts() {
+        use ed25519_dalek::SigningKey;
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let private = dir.path().join("private");
+        fs::write(&private, key.to_bytes()).unwrap();
+        fs::write(
+            dir.path().join(format!(
+                "{}.pub",
+                crate::util::hash::sha256_hex(key.verifying_key().as_bytes())
+            )),
+            key.verifying_key().as_bytes(),
+        )
+        .unwrap();
+        let data = dir.path().join("data.tar");
+        let meta = dir.path().join("meta.tar");
+        let archive = dir.path().join("signed.sam");
+        fs::write(&data, b"payload archive bytes").unwrap();
+        fs::write(&meta, b"scripts archive bytes").unwrap();
+        crate::package::sam::create_sam(
+            &Manifest::default(),
+            data.to_str().unwrap(),
+            Some(meta.to_str().unwrap()),
+            archive.to_str().unwrap(),
+        )
+        .unwrap();
+        crate::package::sam::sign_archive(archive.to_str().unwrap(), private.to_str().unwrap())
+            .unwrap();
+        let manifest = crate::package::sam::read_manifest(archive.to_str().unwrap()).unwrap();
+        let bytes = fs::read(archive).unwrap();
+        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut tail = bytes[8 + len..].to_vec();
+        assert!(verify_sam_with_policy(&manifest, &tail, false, dir.path()).is_ok());
+        let last = tail.len() - 1;
+        tail[last] ^= 1;
+        assert!(verify_sam_with_policy(&manifest, &tail, false, dir.path()).is_err());
+        tail.push(0);
+        assert!(verify_sam_with_policy(&manifest, &tail, true, dir.path()).is_err());
     }
 
     #[test]

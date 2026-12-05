@@ -33,10 +33,14 @@ fn read_ar_header(reader: &mut dyn Read) -> SpmResult<Option<ArHeader>> {
 
 fn read_ar_data(reader: &mut dyn Read, size: usize) -> SpmResult<Vec<u8>> {
     let mut data = vec![0u8; size];
-    reader.read_exact(&mut data).map_err(|e| SpmError::other(format!("Failed to read ar data: {e}")))?;
+    reader
+        .read_exact(&mut data)
+        .map_err(|e| SpmError::other(format!("Failed to read ar data: {e}")))?;
     if size % 2 == 1 {
         let mut pad = [0u8; 1];
-        reader.read_exact(&mut pad).map_err(|e| SpmError::other(format!("Failed to read ar padding: {e}")))?;
+        reader
+            .read_exact(&mut pad)
+            .map_err(|e| SpmError::other(format!("Failed to read ar padding: {e}")))?;
     }
     Ok(data)
 }
@@ -50,21 +54,52 @@ fn normalize_ar_name(name: &str) -> &str {
 }
 
 pub fn extract_deb(path: &str, target: &str) -> SpmResult<()> {
-    let data = std::fs::read(path)
-        .map_err(|e| SpmError::invalid_format(format!("Failed to read .deb file '{}': {}", path, e)))?;
+    let data = std::fs::read(path).map_err(|e| {
+        SpmError::invalid_format(format!("Failed to read .deb file '{}': {}", path, e))
+    })?;
     crate::package::extract::deb::extract_deb_sync(&data, std::path::Path::new(target))
 }
 
 pub fn parse_deb_control(path: &str) -> SpmResult<Package> {
-    parse_deb_control_fallback(path)
+    parse_deb_control_policy(path, false)
+}
+pub(crate) fn validate_host_predepends(path: &str) -> SpmResult<()> {
+    parse_deb_control_policy(path, true).map(|_| ())
+}
+fn has_predepends(content: &str) -> bool {
+    let mut predepends = false;
+    for line in content.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if predepends && !line.trim().is_empty() {
+                return true;
+            }
+        } else {
+            predepends = false;
+            if let Some((key, value)) = line.split_once(':') {
+                predepends = key.trim().eq_ignore_ascii_case("Pre-Depends");
+                if predepends && !value.trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+fn parse_deb_control_policy(path: &str, reject_predepends: bool) -> SpmResult<Package> {
+    parse_deb_control_fallback(path, reject_predepends)
 }
 
-fn parse_deb_control_fallback(path: &str) -> SpmResult<Package> {
-    let mut file = fs::File::open(path).map_err(|e| SpmError::invalid_format(format!("Failed to open .deb file {path}: {e}")))?;
+fn parse_deb_control_fallback(path: &str, reject_predepends: bool) -> SpmResult<Package> {
+    crate::package::extract::deb::validate_deb(&fs::read(path)?)?;
+    let mut file = fs::File::open(path)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to open .deb file {path}: {e}")))?;
     let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).map_err(|e| SpmError::invalid_format(format!("Failed to read ar magic: {e}")))?;
+    file.read_exact(&mut magic)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to read ar magic: {e}")))?;
     if &magic != AR_MAGIC {
-        return Err(SpmError::invalid_format("Invalid .deb file: not an ar archive"));
+        return Err(SpmError::invalid_format(
+            "Invalid .deb file: not an ar archive",
+        ));
     }
 
     let mut control_content = String::new();
@@ -79,13 +114,18 @@ fn parse_deb_control_fallback(path: &str) -> SpmResult<Package> {
             if data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
                 let mut decoder = zstd::Decoder::new(&data[..])
                     .map_err(|e| SpmError::compression(format!("zstd init: {e}")))?;
-                decoder.read_to_end(&mut decompressed)?;
+                decompressed =
+                    crate::package::extract::read_bounded(&mut decoder, 16 * 1024 * 1024)?;
             } else if data.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A]) {
                 let mut decoder = xz2::read::XzDecoder::new(&data[..]);
-                decoder.read_to_end(&mut decompressed)?;
+                decompressed =
+                    crate::package::extract::read_bounded(&mut decoder, 16 * 1024 * 1024)?;
+            } else if name == "control.tar" {
+                decompressed.extend_from_slice(&data);
             } else {
                 let mut decoder = flate2::read::GzDecoder::new(&data[..]);
-                decoder.read_to_end(&mut decompressed)?;
+                decompressed =
+                    crate::package::extract::read_bounded(&mut decoder, 16 * 1024 * 1024)?;
             }
 
             if !decompressed.is_empty() {
@@ -106,6 +146,9 @@ fn parse_deb_control_fallback(path: &str) -> SpmResult<Package> {
         return Err(SpmError::invalid_format("No control file found in .deb"));
     }
 
+    if reject_predepends && has_predepends(&control_content) {
+        return Err(SpmError::invalid_format("Local DEB host-script exception does not support Pre-Depends; prerequisite availability and configuration must be validated by a lifecycle-aware adapter. No script executed."));
+    }
     parse_deb822(&control_content, path)
 }
 
@@ -173,12 +216,19 @@ fn parse_depends(value: &str) -> Vec<Dependency> {
     for part in value.split(',') {
         let part = part.trim();
         // OR alternatives: only pick the first one (consistent with index/deb.rs:process_dep)
-        let chosen = part.split('|').map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("");
+        let chosen = part
+            .split('|')
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
         if chosen.is_empty() {
             continue;
         }
         let (name, version) = if let Some((n, v)) = chosen.split_once('(') {
-            (n.trim().to_string(), v.trim_matches(|c: char| c == ')' || c == ' ').to_string())
+            (
+                n.trim().to_string(),
+                v.trim_matches(|c: char| c == ')' || c == ' ').to_string(),
+            )
         } else {
             (chosen.to_string(), String::new())
         };
@@ -196,6 +246,18 @@ fn parse_depends(value: &str) -> Vec<Dependency> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn predepends_policy_detects_folded_and_duplicate_fields() {
+        assert!(has_predepends(
+            "Package: test\nPre-Depends: helper (>= 1)\n"
+        ));
+        assert!(has_predepends("Pre-Depends:\n helper\nDescription: test\n"));
+        assert!(has_predepends("Pre-Depends:\nPre-Depends: helper\n"));
+        assert!(!has_predepends(
+            "Description: Pre-Depends: helper\nDepends: helper\n"
+        ));
+        assert!(!has_predepends("Pre-Depends:\nDepends: helper\n"));
+    }
     #[test]
     fn test_parse_deb822_basic() {
         let control = "Package: nginx\nVersion: 1.27.0\nArchitecture: amd64\nMaintainer: Test\nDescription: A test\n";
@@ -224,7 +286,8 @@ mod tests {
 
     #[test]
     fn test_parse_deb822_multiline() {
-        let control = "Package: nginx\nDescription: A web server\n It is very fast\n And reliable\n";
+        let control =
+            "Package: nginx\nDescription: A web server\n It is very fast\n And reliable\n";
         let pkg = parse_deb822(control, "test.deb").unwrap();
         assert!(pkg.description.contains("web server"));
         assert!(pkg.description.contains("very fast"));

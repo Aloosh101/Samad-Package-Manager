@@ -35,8 +35,10 @@ mod imp {
     pub struct AccessFs(pub u64);
 
     impl AccessFs {
-        pub const READ: AccessFs = AccessFs(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
-        pub const WRITE: AccessFs = AccessFs(LANDLOCK_ACCESS_FS_WRITE_FILE);
+        pub const READ: AccessFs =
+            AccessFs(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+        pub const WRITE: AccessFs =
+            AccessFs(LANDLOCK_ACCESS_FS_WRITE_FILE | (((1 << 13) - 1) & !((1 << 4) - 1)));
         pub const EXECUTE: AccessFs = AccessFs(LANDLOCK_ACCESS_FS_EXECUTE);
     }
 
@@ -52,10 +54,6 @@ mod imp {
     }
 
     impl LandlockRules {
-        pub fn default() -> Self {
-            Self { rules: Vec::new() }
-        }
-
         pub fn allow_read(mut self, path: &Path) -> Self {
             self.rules.push(LandlockRule {
                 path: path.to_path_buf(),
@@ -82,23 +80,23 @@ mod imp {
 
         pub fn apply(&self) -> Result<(), std::io::Error> {
             if self.rules.is_empty() {
-                return Ok(());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Landlock requires explicit filesystem rules",
+                ));
             }
 
             let attr = landlock_ruleset_attr {
-                handled_access_fs: LANDLOCK_ACCESS_FS_EXECUTE
-                    | LANDLOCK_ACCESS_FS_WRITE_FILE
-                    | LANDLOCK_ACCESS_FS_READ_FILE
-                    | LANDLOCK_ACCESS_FS_READ_DIR,
+                handled_access_fs: (1 << 13) - 1,
             };
 
             let ruleset_fd = unsafe {
-                    libc::syscall(
-                        LANDLOCK_CREATE_RULESET_SYSCALL,
-                        &attr as *const landlock_ruleset_attr,
-                        std::mem::size_of::<landlock_ruleset_attr>(),
-                        0,
-                    ) as libc::c_int
+                libc::syscall(
+                    LANDLOCK_CREATE_RULESET_SYSCALL,
+                    &attr as *const landlock_ruleset_attr,
+                    std::mem::size_of::<landlock_ruleset_attr>(),
+                    0,
+                ) as libc::c_int
             };
 
             if ruleset_fd < 0 {
@@ -106,26 +104,21 @@ mod imp {
                 if err.raw_os_error() == Some(libc::ENOSYS)
                     || err.raw_os_error() == Some(libc::EOPNOTSUPP)
                 {
-                    return Ok(());
+                    return Err(err);
                 }
                 return Err(err);
             }
 
             for rule in &self.rules {
-                let path_c = CString::new(rule.path.as_os_str().as_encoded_bytes())
-                    .map_err(|_| {
+                let path_c =
+                    CString::new(rule.path.as_os_str().as_encoded_bytes()).map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "invalid path for landlock rule",
                         )
                     })?;
 
-                let fd = unsafe {
-                    libc::open(
-                        path_c.as_ptr(),
-                        libc::O_RDONLY | libc::O_CLOEXEC,
-                    )
-                };
+                let fd = unsafe { libc::open(path_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
                 if fd < 0 {
                     unsafe { libc::close(ruleset_fd) };
                     return Err(std::io::Error::last_os_error());
@@ -154,11 +147,7 @@ mod imp {
             }
 
             let ret = unsafe {
-                libc::syscall(
-                    LANDLOCK_RESTRICT_SELF_SYSCALL,
-                    ruleset_fd as libc::c_int,
-                    0,
-                )
+                libc::syscall(LANDLOCK_RESTRICT_SELF_SYSCALL, ruleset_fd as libc::c_int, 0)
             };
             unsafe { libc::close(ruleset_fd) };
 
@@ -167,7 +156,7 @@ mod imp {
                 if err.raw_os_error() == Some(libc::ENOSYS)
                     || err.raw_os_error() == Some(libc::EOPNOTSUPP)
                 {
-                    return Ok(());
+                    return Err(err);
                 }
                 return Err(err);
             }
@@ -203,10 +192,6 @@ mod imp {
     }
 
     impl LandlockRules {
-        pub fn default() -> Self {
-            Self { rules: Vec::new() }
-        }
-
         pub fn allow_read(mut self, path: &Path) -> Self {
             self.rules.push(LandlockRule {
                 path: path.to_path_buf(),

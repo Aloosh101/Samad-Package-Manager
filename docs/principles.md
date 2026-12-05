@@ -6,7 +6,7 @@
 
 ## 1. Pure Rust, Zero External Debt
 
-SPM extracts `.deb`, `.rpm`, and `.sam` archives using pure Rust parsers. No `dpkg`, no `rpm2cpio`, no `apt-get`, no `dnf`. This eliminates an entire class of dependency-chain failures and makes SPM auditable from a single codebase.
+SPM extracts `.deb`, `.rpm`, and `.sam` archives using pure Rust parsers. No external package-engine extraction or download fallback. This eliminates an entire class of dependency-chain failures and makes SPM auditable from a single codebase.
 
 *"A package manager that depends on the very tools it manages has surrendered its independence."*
 

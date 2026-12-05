@@ -4,6 +4,9 @@
 pub mod args;
 pub mod client;
 pub mod group;
+mod guardian;
+mod local_archive;
+mod scripts;
 
 #[cfg(test)]
 mod tests {

@@ -40,8 +40,8 @@ pub enum PackageManager {
 impl std::fmt::Display for PackageManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PackageManager::Apt => write!(f, "apt"),
-            PackageManager::Dnf => write!(f, "dnf"),
+            PackageManager::Apt => write!(f, "Debian/Ubuntu system packages"),
+            PackageManager::Dnf => write!(f, "Fedora-family system packages"),
             PackageManager::Pacman => write!(f, "pacman"),
             PackageManager::Zypper => write!(f, "zypper"),
             PackageManager::Other(s) => write!(f, "{}", s),

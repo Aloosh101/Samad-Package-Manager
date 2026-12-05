@@ -53,7 +53,7 @@ pub struct Alternative {
     pub priority: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ResolvedGraph {
     pub topological_order: Vec<PackageId>,
     pub cycles: Vec<Vec<PackageId>>,
@@ -61,19 +61,6 @@ pub struct ResolvedGraph {
     pub unresolved_deps: Vec<UnresolvedDep>,
     pub metadata_conflicts: Vec<MetadataConflict>,
     pub alternatives: Vec<Alternative>,
-}
-
-impl Default for ResolvedGraph {
-    fn default() -> Self {
-        Self {
-            topological_order: Vec::new(),
-            cycles: Vec::new(),
-            unresolved: Vec::new(),
-            unresolved_deps: Vec::new(),
-            metadata_conflicts: Vec::new(),
-            alternatives: Vec::new(),
-        }
-    }
 }
 
 impl ResolvedGraph {
@@ -105,6 +92,9 @@ impl ResolvedGraph {
     }
 
     pub fn all_package_names(&self) -> Vec<&str> {
-        self.topological_order.iter().map(|p| p.name.as_str()).collect()
+        self.topological_order
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
     }
 }

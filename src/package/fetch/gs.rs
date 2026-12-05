@@ -66,7 +66,9 @@ pub(crate) fn parse_repomd(body: &str) -> SpmResult<(String, String, String)> {
         }
     }
 
-    Err(SpmError::other("primary.xml.gz not found in repomd.xml".to_string()))
+    Err(SpmError::other(
+        "primary.xml.gz not found in repomd.xml".to_string(),
+    ))
 }
 
 /// Package location info extracted from primary.xml
@@ -82,10 +84,7 @@ pub(crate) struct PrimaryInfo {
 
 /// Parse primary.xml.gz content (metadata XML) to find a package by name.
 /// Returns location href, checksum, checksum_type, version, arch.
-pub(crate) fn parse_primary_for_package(
-    body: &str,
-    pkg_name: &str,
-) -> SpmResult<PrimaryInfo> {
+pub(crate) fn parse_primary_for_package(body: &str, pkg_name: &str) -> SpmResult<PrimaryInfo> {
     let mut in_package = false;
     let mut matched = false;
     let mut location = String::new();
@@ -110,7 +109,13 @@ pub(crate) fn parse_primary_for_package(
         }
         if in_package && trimmed.starts_with("</package>") {
             if matched && !location.is_empty() {
-                return Ok(PrimaryInfo { location, checksum, checksum_type, version, arch });
+                return Ok(PrimaryInfo {
+                    location,
+                    checksum,
+                    checksum_type,
+                    version,
+                    arch,
+                });
             }
             in_package = false;
             continue;
@@ -257,68 +262,6 @@ pub(crate) fn verify_sha256(data: &[u8], expected: &str) -> SpmResult<()> {
     Ok(())
 }
 
-/// Download a package from an RPM-MD repository by name.
-/// Returns the .rpm file bytes.
-pub(crate) fn download_rpm_from_repo(
-    repo_base_url: &str,
-    pkg_name: &str,
-) -> SpmResult<Vec<u8>> {
-    // Step 1: Fetch repomd.xml
-    let repomd_url = format!("{}/repodata/repomd.xml", repo_base_url.trim_end_matches('/'));
-    let client = reqwest::blocking::Client::builder()
-        .build()
-        .map_err(|e| SpmError::network(format!("Failed to create HTTP client: {e}")))?;
-    let repomd_resp = client
-        .get(&repomd_url)
-        .send()
-        .map_err(|e| SpmError::network(format!("Failed to fetch repomd.xml: {e}")))?;
-    let max_size: u64 = 16 * 1024 * 1024;
-    let repomd_body = repomd_resp
-        .bytes()
-        .map_err(|e| SpmError::network(format!("Failed to read repomd.xml: {e}")))?;
-    if repomd_body.len() as u64 > max_size {
-        return Err(SpmError::network(format!("repomd.xml too large")));
-    }
-
-    let repomd_text = String::from_utf8_lossy(&repomd_body);
-
-    // Step 2: Parse repomd.xml to find primary.xml.gz
-    let (primary_path, primary_cs, _primary_cs_type) = parse_repomd(&repomd_text)?;
-
-    // Step 3: Fetch and decompress primary.xml.gz
-    let primary_body = fetch_gz_to_string(repo_base_url, &primary_path)?;
-
-    // Step 3b: Verify primary.xml.gz checksum
-    if !primary_cs.is_empty() {
-        if let Err(e) = verify_sha256(primary_body.as_bytes(), &primary_cs) {
-            tracing::warn!("primary.xml.gz checksum mismatch for repo at {repo_base_url}: {e}");
-        }
-    }
-
-    // Step 4: Find package in primary.xml and get location
-    let info = parse_primary_for_package(&primary_body, pkg_name)?;
-
-    // Step 5: Download the actual RPM
-    let rpm_url = if repo_base_url.ends_with('/') {
-        format!("{}{}", repo_base_url, info.location)
-    } else {
-        format!("{}/{}", repo_base_url, info.location)
-    };
-
-    let rpm_body = fetch_file_to_vec(repo_base_url, &info.location)?;
-
-    // Step 6: Verify RPM checksum
-    if !info.checksum.is_empty() {
-        verify_sha256(&rpm_body, &info.checksum)?;
-    }
-
-    tracing::info!(
-        "Downloaded {pkg_name} {version} from {rpm_url}",
-        version = info.version
-    );
-    Ok(rpm_body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,7 +323,13 @@ mod tests {
     #[test]
     fn test_extract_attr() {
         assert_eq!(extract_attr(r#"<data type="primary">"#, "type"), "primary");
-        assert_eq!(extract_attr(r#"<location href="foo/bar.xml"/>"#, "href"), "foo/bar.xml");
-        assert_eq!(extract_attr(r#"<checksum type="sha256">"#, "type"), "sha256");
+        assert_eq!(
+            extract_attr(r#"<location href="foo/bar.xml"/>"#, "href"),
+            "foo/bar.xml"
+        );
+        assert_eq!(
+            extract_attr(r#"<checksum type="sha256">"#, "type"),
+            "sha256"
+        );
     }
 }

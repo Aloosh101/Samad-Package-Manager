@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 astech team
 
-/// SPM is 100% pure Rust — no external backends required.
+/// Core package operations do not require external package-manager engines.
 pub fn check_missing() -> Vec<&'static str> {
     Vec::new()
 }
 
-/// No-op. All system operations are performed via pure Rust libraries.
+/// Optional system-service and package-script integrations have separate requirements.
 pub fn show_warnings() {}
 
 /// Parse a dependency name + optional version constraint from deb822/RPM format.
@@ -20,10 +20,15 @@ pub fn parse_dep_entry(raw: &str) -> (String, String) {
     }
     for op in &[">=", "<=", ">>", "<<", "=", ">", "<"] {
         if let Some((name_part, ver)) = raw.split_once(op) {
-            return (name_part.trim().to_string(), format!("{} {}", op, ver.trim()));
+            return (
+                name_part.trim().to_string(),
+                format!("{} {}", op, ver.trim()),
+            );
         }
     }
-    let clean = raw.trim_matches(|c| c == '<' || c == '>' || c == '=' || c == ' ').to_string();
+    let clean = raw
+        .trim_matches(|c| c == '<' || c == '>' || c == '=' || c == ' ')
+        .to_string();
     (clean, String::new())
 }
 
@@ -76,8 +81,14 @@ mod tests {
 
     #[test]
     fn test_parse_op_ver_typical() {
-        assert_eq!(parse_op_ver(">= 1.2.3"), (">=".to_string(), "1.2.3".to_string()));
-        assert_eq!(parse_op_ver("<= 5.0"), ("<=".to_string(), "5.0".to_string()));
+        assert_eq!(
+            parse_op_ver(">= 1.2.3"),
+            (">=".to_string(), "1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_op_ver("<= 5.0"),
+            ("<=".to_string(), "5.0".to_string())
+        );
         assert_eq!(parse_op_ver("= 2.0"), ("=".to_string(), "2.0".to_string()));
     }
 

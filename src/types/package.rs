@@ -21,6 +21,10 @@ pub struct Package {
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageId {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<crate::package::candidate::PackageCandidate>,
+    #[serde(default)]
+    pub source_repo: Option<String>,
     pub name: String,
     pub format: PackageFormat,
     pub version: String,
@@ -34,11 +38,23 @@ impl std::fmt::Display for PackageId {
 
 impl PackageId {
     pub fn new(name: &str, format: PackageFormat) -> Self {
-        Self { name: name.to_string(), format, version: String::new() }
+        Self {
+            candidate: None,
+            source_repo: None,
+            name: name.to_string(),
+            format,
+            version: String::new(),
+        }
     }
 
     pub fn new_v(name: &str, format: PackageFormat, version: &str) -> Self {
-        Self { name: name.to_string(), format, version: version.to_string() }
+        Self {
+            candidate: None,
+            source_repo: None,
+            name: name.to_string(),
+            format,
+            version: version.to_string(),
+        }
     }
 
     pub fn package_key(&self) -> String {
@@ -55,15 +71,23 @@ impl std::str::FromStr for PackageId {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.rsplit_once(':').and_then(|(name, fmt)| {
-            let format = match fmt.to_lowercase().as_str() {
-                "deb" => Some(PackageFormat::Deb),
-                "rpm" => Some(PackageFormat::Rpm),
-                "sam" => Some(PackageFormat::Sam),
-                _ => None,
-            }?;
-            Some(PackageId { name: name.to_string(), format, version: String::new() })
-        }).ok_or(())
+        s.rsplit_once(':')
+            .and_then(|(name, fmt)| {
+                let format = match fmt.to_lowercase().as_str() {
+                    "deb" => Some(PackageFormat::Deb),
+                    "rpm" => Some(PackageFormat::Rpm),
+                    "sam" => Some(PackageFormat::Sam),
+                    _ => None,
+                }?;
+                Some(PackageId {
+                    candidate: None,
+                    source_repo: None,
+                    name: name.to_string(),
+                    format,
+                    version: String::new(),
+                })
+            })
+            .ok_or(())
     }
 }
 
@@ -159,6 +183,7 @@ pub enum SysuserType {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TmpfileEntry {
     pub path: String,
     pub mode: String,

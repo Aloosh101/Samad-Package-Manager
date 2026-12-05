@@ -1,0 +1,8 @@
+# Explicit x86_64 example; verify release/architecture before enabling.
+source = "rpm"
+enabled = false
+priority = 90
+release = "44"
+metadata_auth = "https-metalink"
+metalink = ["https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64", "https://mirrors.fedoraproject.org/metalink?repo=updates-released-f44&arch=x86_64"]
+key_fingerprints = ["36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6"]

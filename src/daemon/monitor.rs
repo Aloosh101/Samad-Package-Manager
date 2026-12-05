@@ -12,6 +12,12 @@ pub struct DaemonMonitor {
     watcher: Option<RecommendedWatcher>,
 }
 
+impl Default for DaemonMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DaemonMonitor {
     pub fn new() -> Self {
         Self { watcher: None }
@@ -29,9 +35,7 @@ impl DaemonMonitor {
             if p.exists() {
                 watcher
                     .watch(p, RecursiveMode::Recursive)
-                    .map_err(|e| {
-                        SpmError::other(format!("Failed to watch {}: {e}", path_str))
-                    })?;
+                    .map_err(|e| SpmError::other(format!("Failed to watch {}: {e}", path_str)))?;
                 tracing::info!("Monitoring path: {path_str}");
             } else {
                 tracing::warn!("Path does not exist, skipping: {path_str}");

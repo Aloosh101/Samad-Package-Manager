@@ -17,6 +17,7 @@ struct CacheEntry {
 
 pub struct DependencyCache {
     epoch: u64,
+    scope: String,
     ttl: Duration,
     entries: HashMap<String, CacheEntry>,
 }
@@ -25,6 +26,7 @@ impl DependencyCache {
     pub fn new() -> Self {
         Self {
             epoch: 0,
+            scope: String::new(),
             ttl: Duration::from_secs(DEFAULT_TTL_SECS),
             entries: HashMap::new(),
         }
@@ -33,13 +35,25 @@ impl DependencyCache {
     pub fn with_ttl(ttl_secs: u64) -> Self {
         Self {
             epoch: 0,
+            scope: String::new(),
             ttl: Duration::from_secs(ttl_secs),
             entries: HashMap::new(),
         }
     }
 
     fn cache_key(root: &PackageId, strategy: u8) -> String {
-        format!("{}:{}:{}:e{}", root.name, root.format, root.version, strategy)
+        format!(
+            "{}:e{}",
+            serde_json::to_string(root).expect("serializable package identity"),
+            strategy
+        )
+    }
+
+    pub fn set_scope(&mut self, scope: String) {
+        if self.scope != scope {
+            self.invalidate_all();
+            self.scope = scope;
+        }
     }
 
     pub fn get(&self, root: &PackageId, strategy: u8) -> Option<Vec<PackageId>> {

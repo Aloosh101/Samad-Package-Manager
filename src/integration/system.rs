@@ -8,13 +8,131 @@ use std::path::Path;
 
 use crate::error::{SpmError, SpmResult};
 
-pub fn daemon_reload() {
-    // Signal systemd to reload unit files by sending SIGHUP to PID 1.
-    // This is the same underlying mechanism systemctl uses.
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(1),
-        nix::sys::signal::Signal::SIGHUP,
-    );
+#[derive(Debug, Clone, Copy)]
+pub enum ServiceOperation {
+    Start,
+    Stop,
+    Restart,
+    Enable,
+    Disable,
+    Reload,
+}
+impl ServiceOperation {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Start => "StartUnit",
+            Self::Stop => "StopUnit",
+            Self::Restart => "RestartUnit",
+            Self::Enable => "EnableUnitFiles",
+            Self::Disable => "DisableUnitFiles",
+            Self::Reload => "Reload",
+        }
+    }
+}
+pub(crate) fn validate_unit(unit: &str) -> SpmResult<()> {
+    if unit.is_empty()
+        || unit.len() > 255
+        || unit.starts_with('.')
+        || !unit.contains('.')
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.@:".contains(&b))
+    {
+        return Err(SpmError::invalid_format("Invalid systemd unit name"));
+    }
+    Ok(())
+}
+/// Run D-Bus work on a private runtime, safe from synchronous hooks and Tokio workers.
+pub fn service_operation(operation: ServiceOperation, unit: &str) -> SpmResult<()> {
+    if !matches!(operation, ServiceOperation::Reload) {
+        validate_unit(unit)?;
+    }
+    let unit = unit.to_owned();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                service_request(operation, &unit),
+            )
+            .await
+            .map_err(|_| {
+                SpmError::other("systemd D-Bus operation timed out; inspect service state")
+            })?
+        })
+    })
+    .join()
+    .map_err(|_| SpmError::other("systemd D-Bus worker panicked"))?
+}
+async fn service_request(operation: ServiceOperation, unit: &str) -> SpmResult<()> {
+    let connection = zbus::Connection::system()
+        .await
+        .map_err(|e| SpmError::other(e.to_string()))?;
+    service_request_on(&connection, operation, unit).await
+}
+async fn service_request_on(
+    connection: &zbus::Connection,
+    operation: ServiceOperation,
+    unit: &str,
+) -> SpmResult<()> {
+    use futures::StreamExt;
+    let result: Result<(), zbus::Error> = async {
+        let manager = zbus::Proxy::new(
+            connection,
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        .await?;
+        match operation {
+            ServiceOperation::Reload => manager.call::<_, _, ()>("Reload", &()).await?,
+            ServiceOperation::Enable | ServiceOperation::Disable => {
+                let units = vec![unit];
+                let _: (bool, Vec<(String, String, String)>) =
+                    if matches!(operation, ServiceOperation::Enable) {
+                        manager
+                            .call(operation.method(), &(units, false, false))
+                            .await?
+                    } else {
+                        let changes: Vec<(String, String, String)> =
+                            manager.call(operation.method(), &(units, false)).await?;
+                        (false, changes)
+                    };
+                manager.call::<_, _, ()>("Reload", &()).await?;
+            }
+            ServiceOperation::Start | ServiceOperation::Stop | ServiceOperation::Restart => {
+                manager.call::<_, _, ()>("Subscribe", &()).await?;
+                let mut completed = manager.receive_signal("JobRemoved").await?;
+                let job: zbus::zvariant::OwnedObjectPath =
+                    manager.call(operation.method(), &(unit, "replace")).await?;
+                while let Some(signal) = completed.next().await {
+                    let (_, path, _, status): (
+                        u32,
+                        zbus::zvariant::OwnedObjectPath,
+                        String,
+                        String,
+                    ) = signal.body().deserialize()?;
+                    if path == job {
+                        if status == "done" {
+                            return Ok(());
+                        }
+                        return Err(zbus::Error::Failure(format!(
+                            "systemd job for {unit}: {status}"
+                        )));
+                    }
+                }
+                return Err(zbus::Error::Failure("systemd job observation lost".into()));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    result.map_err(|e| SpmError::other(format!("systemd D-Bus {}: {e}", operation.method())))
+}
+pub fn daemon_reload() -> SpmResult<()> {
+    service_operation(ServiceOperation::Reload, "")
 }
 
 fn read_etc_passwd() -> SpmResult<String> {
@@ -54,7 +172,10 @@ pub fn create_sysuser(
     _groups: &[String],
 ) -> SpmResult<()> {
     let passwd = read_etc_passwd()?;
-    if passwd.lines().any(|line| line.split(':').next() == Some(username)) {
+    if passwd
+        .lines()
+        .any(|line| line.split(':').next() == Some(username))
+    {
         tracing::debug!("User '{}' already exists, skipping", username);
         return Ok(());
     }
@@ -68,8 +189,11 @@ pub fn create_sysuser(
         .any(|line| line.split(':').next() == Some(username))
     {
         let group_line = format!("{}:x:{}:\n", username, gid);
-        fs::write("/etc/group", format!("{}{}", group_content.trim_end(), group_line))
-            .map_err(|e| SpmError::other(format!("Failed to write /etc/group: {e}")))?;
+        fs::write(
+            "/etc/group",
+            format!("{}{}", group_content.trim_end(), group_line),
+        )
+        .map_err(|e| SpmError::other(format!("Failed to write /etc/group: {e}")))?;
     }
 
     let passwd_line = format!("{}:x:{}:{}::/:/sbin/nologin\n", username, uid, gid);
@@ -87,10 +211,16 @@ pub fn create_tmpfile(path: &Path, mode: u32, owner: &str) -> SpmResult<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let file = fs::File::create(path)
-        .map_err(|e| SpmError::other(format!("Failed to create tmpfile {}: {e}", path.display())))?;
+    let file = fs::File::create(path).map_err(|e| {
+        SpmError::other(format!("Failed to create tmpfile {}: {e}", path.display()))
+    })?;
     file.set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|e| SpmError::other(format!("Failed to set permissions on {}: {e}", path.display())))?;
+        .map_err(|e| {
+            SpmError::other(format!(
+                "Failed to set permissions on {}: {e}",
+                path.display()
+            ))
+        })?;
     drop(file);
 
     let (uid_val, gid_val) = if let Some((user, group)) = owner.split_once(':') {
@@ -111,7 +241,10 @@ pub fn create_tmpfile(path: &Path, mode: u32, owner: &str) -> SpmResult<()> {
     let cpath = CString::new(path.to_string_lossy().as_ref())
         .map_err(|e| SpmError::other(format!("Invalid path: {e}")))?;
     let fd = unsafe {
-        libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
     };
     if fd < 0 {
         return Err(SpmError::other(format!(
@@ -171,3 +304,24 @@ fn lookup_user_group(user: &str) -> SpmResult<u32> {
     }
     Err(SpmError::other(format!("User '{user}' not found")))
 }
+
+#[cfg(test)]
+mod native_service_tests {
+    #[test]
+    fn service_operations_have_distinct_native_requests() {
+        assert_eq!(super::ServiceOperation::Start.method(), "StartUnit");
+        assert_eq!(super::ServiceOperation::Stop.method(), "StopUnit");
+        assert_eq!(super::ServiceOperation::Enable.method(), "EnableUnitFiles");
+        assert_eq!(
+            super::ServiceOperation::Disable.method(),
+            "DisableUnitFiles"
+        );
+        assert!(super::validate_unit("x.service\nBad").is_err());
+        assert!(super::validate_unit("../evil.service").is_err());
+        assert!(super::validate_unit("spmd.service").is_ok());
+    }
+}
+
+#[cfg(test)]
+#[path = "system_bus_tests.rs"]
+mod bus_tests;

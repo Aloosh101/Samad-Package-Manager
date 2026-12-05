@@ -19,11 +19,11 @@ use std::io;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use nix::sys::signal::{kill as nix_kill, Signal};
-use nix::unistd::Pid;
 use crate::output;
 use crate::ux::prompts::SpmPrompts;
 use crate::ux::{PackageManager, ResolutionOption, RiskLevel};
+use nix::sys::signal::{kill as nix_kill, Signal};
+use nix::unistd::Pid;
 
 /// A resolution to a foreign-package-manager conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,9 +96,10 @@ impl PackageManagerDetector {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT DISTINCT p.name FROM packages p \
                  JOIN files fi ON fi.packageId = p.packageId \
-                 WHERE fi.name = ?1 LIMIT 1"
+                 WHERE fi.name = ?1 LIMIT 1",
             ) {
-                if let Ok(rows) = stmt.query_map([path_str.as_ref()], |row| row.get::<_, String>(0)) {
+                if let Ok(rows) = stmt.query_map([path_str.as_ref()], |row| row.get::<_, String>(0))
+                {
                     return rows.filter_map(|r| r.ok()).next();
                 }
             }
@@ -111,22 +112,19 @@ impl PackageManagerDetector {
     /// Returns `None` when no foreign package manager claims the file.
     pub fn detect_by_file(path: &Path) -> Option<PackageManager> {
         // dpkg-based (Debian / Ubuntu)
-        if Path::new("/var/lib/dpkg/status").exists() {
-            if Self::query_dpkg(path).is_some() {
-                return Some(PackageManager::Apt);
-            }
+        if Path::new("/var/lib/dpkg/status").exists() && Self::query_dpkg(path).is_some() {
+            return Some(PackageManager::Apt);
         }
 
         // rpm-based (Fedora / RHEL / openSUSE)
-        if Path::new("/var/lib/rpm/Packages").exists()
-            || Path::new("/var/lib/rpm/rpmdb.sqlite").exists()
+        if (Path::new("/var/lib/rpm/Packages").exists()
+            || Path::new("/var/lib/rpm/rpmdb.sqlite").exists())
+            && Self::query_rpm(path).is_some()
         {
-            if Self::query_rpm(path).is_some() {
-                if Path::new("/etc/zypp").is_dir() {
-                    return Some(PackageManager::Zypper);
-                }
-                return Some(PackageManager::Dnf);
+            if Path::new("/etc/zypp").is_dir() {
+                return Some(PackageManager::Zypper);
             }
+            return Some(PackageManager::Dnf);
         }
 
         // pacman (Arch Linux) — read /var/lib/pacman/local/*/files
@@ -135,7 +133,10 @@ impl PackageManagerDetector {
                 for entry in entries.flatten() {
                     let files_path = entry.path().join("files");
                     if let Ok(content) = std::fs::read_to_string(&files_path) {
-                        if content.lines().any(|l| l.trim() == path.to_string_lossy().as_ref()) {
+                        if content
+                            .lines()
+                            .any(|l| l.trim() == path.to_string_lossy().as_ref())
+                        {
                             return Some(PackageManager::Pacman);
                         }
                     }
@@ -185,7 +186,8 @@ impl PackageManagerDetector {
         // rpm: check SQLite database
         if Path::new("/var/lib/rpm/rpmdb.sqlite").exists() {
             if let Ok(conn) = rusqlite::Connection::open("/var/lib/rpm/rpmdb.sqlite") {
-                if let Ok(mut stmt) = conn.prepare("SELECT 1 FROM packages WHERE name = ?1 LIMIT 1") {
+                if let Ok(mut stmt) = conn.prepare("SELECT 1 FROM packages WHERE name = ?1 LIMIT 1")
+                {
                     if stmt.exists([name]).unwrap_or(false) {
                         return if Path::new("/etc/zypp").is_dir() {
                             Some(PackageManager::Zypper)
@@ -238,13 +240,13 @@ impl ProcessFreezer {
     /// Suspend a process by PID using `SIGSTOP`.
     pub fn freeze(pid: u32) -> io::Result<()> {
         nix_kill(Pid::from_raw(pid as i32), Signal::SIGSTOP)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("freeze PID {pid}: {e}")))
+            .map_err(|e| io::Error::other(format!("freeze PID {pid}: {e}")))
     }
 
     /// Resume a previously frozen process with `SIGCONT`.
     pub fn unfreeze(pid: u32) -> io::Result<()> {
         nix_kill(Pid::from_raw(pid as i32), Signal::SIGCONT)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("unfreeze PID {pid}: {e}")))
+            .map_err(|e| io::Error::other(format!("unfreeze PID {pid}: {e}")))
     }
 
     /// Freeze every process matching the given package manager name
@@ -266,13 +268,12 @@ impl ProcessFreezer {
                     Ok(c) => c.trim().to_string(),
                     Err(_) => continue,
                 };
-                if comm.contains(&name)
+                if (comm.contains(&name)
                     || (name == "apt" && comm.contains("dpkg"))
-                    || (name == "dnf" && comm.contains("rpm"))
+                    || (name == "dnf" && comm.contains("rpm")))
+                    && Self::freeze(pid).is_ok()
                 {
-                    if Self::freeze(pid).is_ok() {
-                        frozen.push(pid);
-                    }
+                    frozen.push(pid);
                 }
             }
         }

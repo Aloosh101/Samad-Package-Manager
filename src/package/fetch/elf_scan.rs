@@ -1,106 +1,95 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 astech team
+use crate::error::{SpmError, SpmResult};
+use crate::integration::elf::{self, ElfMetadata};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-use std::collections::HashSet;
-use std::path::Path;
-
-use crate::integration::elf;
-
-pub fn scan_elf_needed(extracted_dir: &str) -> Vec<String> {
-    let base = Path::new(extracted_dir);
-    if !base.exists() {
-        return Vec::new();
+/// Parse all ELF files. Walk, read, and parse failures are fatal.
+pub fn scan_elf_metadata(base: &Path) -> SpmResult<Vec<(PathBuf, ElfMetadata)>> {
+    if !base.is_dir() {
+        return Err(SpmError::invalid_format("ELF scan root is not a directory"));
     }
-
-    let mut all_needed: HashSet<String> = HashSet::new();
-
+    let mut binaries = Vec::new();
     for entry in walkdir::WalkDir::new(base).min_depth(1) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let entry =
+            entry.map_err(|e| SpmError::other(format!("ELF directory scan failed: {e}")))?;
         if !entry.file_type().is_file() {
             continue;
         }
-        if !crate::util::fs::is_elf(entry.path()) {
-            continue;
-        }
-
-        if let Ok(needed) = elf::get_dynamic_dependencies(entry.path()) {
-            for lib in needed {
-                all_needed.insert(lib);
+        let mut file = std::fs::File::open(entry.path())?;
+        let mut magic = [0; 4];
+        let mut read = 0;
+        while read < magic.len() {
+            let count = file.read(&mut magic[read..])?;
+            if count == 0 {
+                break;
             }
+            read += count;
+        }
+        if &magic == b"\x7fELF" {
+            binaries.push((entry.path().to_path_buf(), elf::inspect_elf(entry.path())?));
         }
     }
-
-    let mut result: Vec<String> = all_needed.into_iter().collect();
-    result.sort();
-    result
+    binaries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(binaries)
 }
-
-/// Check if a NEEDED library is provided by files inside the package itself.
-pub fn package_provides_elf(extracted_dir: &str, soname: &str) -> bool {
-    let base = Path::new(extracted_dir);
-    if !base.exists() {
-        return false;
-    }
-
-    for entry in walkdir::WalkDir::new(base).min_depth(1) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy();
-        if fname == soname || fname.starts_with(soname) {
-            return true;
-        }
-    }
-    false
+pub fn scan_elf_needed(extracted_dir: &str) -> SpmResult<Vec<String>> {
+    Ok(scan_elf_metadata(Path::new(extracted_dir))?
+        .into_iter()
+        .flat_map(|(_, meta)| meta.needed)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
-
-/// Filter a list of NEEDED sonames to only those NOT provided by the package itself.
-pub fn missing_elf_needed(extracted_dir: &str, needed: &[String]) -> Vec<String> {
-    needed
+pub fn package_provides_elf(extracted_dir: &str, soname: &str) -> SpmResult<bool> {
+    Ok(scan_elf_metadata(Path::new(extracted_dir))?
         .iter()
-        .filter(|soname| !package_provides_elf(extracted_dir, soname))
-        .cloned()
-        .collect()
+        .any(|(_, meta)| meta.soname.as_deref() == Some(soname)))
+}
+pub fn missing_elf_needed(extracted_dir: &str, needed: &[String]) -> SpmResult<Vec<String>> {
+    let binaries = scan_elf_metadata(Path::new(extracted_dir))?;
+    let mut missing = Vec::new();
+    for soname in needed {
+        let consumers: Vec<_> = binaries
+            .iter()
+            .filter(|(_, meta)| meta.needed.contains(soname))
+            .collect();
+        let providers: Vec<_> = binaries
+            .iter()
+            .filter(|(_, meta)| meta.soname.as_deref() == Some(soname))
+            .collect();
+        if consumers.is_empty()
+            || consumers.iter().any(|(_, consumer)| {
+                !providers.iter().any(|(_, provider)| {
+                    elf::validate_compatibility(consumer, soname, provider).is_ok()
+                })
+            })
+        {
+            missing.push(soname.clone());
+        }
+    }
+    Ok(missing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn test_package_provides_elf_found() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("libfoo.so.6"), b"dummy content").unwrap();
-        assert!(package_provides_elf(dir.path().to_str().unwrap(), "libfoo.so.6"));
-    }
-
-    #[test]
-    fn test_package_provides_elf_not_found() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("libfoo.so.6"), b"dummy content").unwrap();
-        assert!(!package_provides_elf(dir.path().to_str().unwrap(), "libbar.so.6"));
-    }
-
-    #[test]
-    fn test_missing_elf_needed_filters_provided() {
+    fn filenames_do_not_supply_sonames() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("libfoo.so.6"), b"dummy").unwrap();
-        let needed = vec!["libfoo.so.6".to_string(), "libbar.so.6".to_string()];
-        let missing = missing_elf_needed(dir.path().to_str().unwrap(), &needed);
-        assert_eq!(missing, vec!["libbar.so.6"]);
+        assert!(!package_provides_elf(dir.path().to_str().unwrap(), "libfoo.so.6").unwrap());
+        assert!(!package_provides_elf(dir.path().to_str().unwrap(), "libfoo.so").unwrap());
     }
-
     #[test]
-    fn test_scan_elf_needed_empty_dir() {
+    fn malformed_elf_and_absent_scan_root_are_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let result = scan_elf_needed(dir.path().to_str().unwrap());
-        assert!(result.is_empty());
+        assert!(scan_elf_needed(dir.path().to_str().unwrap())
+            .unwrap()
+            .is_empty());
+        std::fs::write(dir.path().join("broken"), b"\x7fELFbroken").unwrap();
+        assert!(scan_elf_needed(dir.path().to_str().unwrap()).is_err());
+        assert!(scan_elf_metadata(&dir.path().join("absent")).is_err());
     }
 }

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -55,6 +54,8 @@ pub struct TransactionResult {
     pub timestamp: String,
 }
 
+type DetectedConflicts = (Vec<String>, HashMap<String, Vec<String>>);
+
 pub struct TransactionManager {
     store: StoreManager,
     hooks: bool,
@@ -84,6 +85,20 @@ impl TransactionManager {
         // Phase 1: Fetch & Verify (parallel)
         // ═══════════════════════════════════════════════════════════
         let mut fetched = self.phase_fetch_verify(&plan, creds).await?;
+        crate::package::compatibility::preflight_saved_triggers()?;
+        for package in &fetched {
+            crate::package::compatibility::preflight_payload(
+                &package.pkg.name,
+                &package.scripts,
+                &package.manifest,
+                std::path::Path::new(&package.extracted_dir),
+            )?;
+            scripts::ensure_engine_independent(&package.scripts)?;
+            crate::package::compatibility::preflight_manifest(
+                &package.pkg.name,
+                &package.manifest,
+            )?;
+        }
 
         // ═══════════════════════════════════════════════════════════
         // Phase 2: Conflict Detection
@@ -165,8 +180,7 @@ impl TransactionManager {
                             Ok(c) => c,
                             Err(_) => return None,
                         };
-                        if let Ok(fetched) = fetch::fetch_and_extract(&name, rn, rc, false, &conn)
-                        {
+                        if let Ok(fetched) = fetch::fetch_and_extract(&name, rn, rc, false, &conn) {
                             return Some(fetched);
                         }
                     }
@@ -177,8 +191,7 @@ impl TransactionManager {
                             Ok(c) => c,
                             Err(_) => return None,
                         };
-                        if let Ok(fetched) = fetch::fetch_and_extract(&name, rn, rc, false, &conn)
-                        {
+                        if let Ok(fetched) = fetch::fetch_and_extract(&name, rn, rc, false, &conn) {
                             return Some(fetched);
                         }
                     }
@@ -227,7 +240,7 @@ impl TransactionManager {
         &self,
         plan: &InstallPlan,
         fetched: &[fetch::FetchedPackage],
-    ) -> SpmResult<(Vec<String>, HashMap<String, Vec<String>>)> {
+    ) -> SpmResult<DetectedConflicts> {
         let mut removed: Vec<String> = Vec::new();
         let mut all_file_conflicts: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -304,6 +317,7 @@ impl TransactionManager {
             Ok(hashes)
         })?;
 
+        let conn = db::get_connection()?;
         let mut store_hashes = Vec::new();
         let mut guards = Vec::new();
 
@@ -323,7 +337,7 @@ impl TransactionManager {
 
                 pkg_store::set_rpath_on_elfs(&store_path, &dep_store_dirs)?;
 
-                let symlinks = pkg_store::create_fhs_symlinks(&store_path)?;
+                let symlinks = pkg_store::create_fhs_symlinks(&store_path, &conn)?;
 
                 let mut guard = RollbackGuard::new();
                 guard.set_store_hash(pkg_hash.clone());
@@ -351,7 +365,7 @@ impl TransactionManager {
         for f in fetched {
             if let Some(ref script) = f.scripts.preinst {
                 tracing::info!("Running preinst for {}", f.pkg.name);
-                let _ = scripts::run_script(script, "install");
+                scripts::run_script(script, "install")?;
             }
         }
         Ok(())
@@ -447,7 +461,7 @@ impl TransactionManager {
         for f in fetched {
             if let Some(ref script) = f.scripts.postinst {
                 tracing::info!("Running postinst for {}", f.pkg.name);
-                let _ = scripts::run_script(script, "configure");
+                scripts::run_script(script, "configure")?;
             }
         }
 
@@ -465,10 +479,10 @@ impl TransactionManager {
 
             let manifests: Vec<&Manifest> = fetched.iter().map(|f| &f.manifest).collect();
 
-            hooks::run_sam_v2_hooks(&manifests);
-            crate::package::triggers::run_triggers("install", &installed_names);
+            hooks::run_sam_v2_hooks(&manifests)?;
+            crate::package::triggers::run_triggers("install", &installed_names)?;
             if !removed.is_empty() {
-                crate::package::triggers::run_triggers("remove", removed);
+                crate::package::triggers::run_triggers("remove", removed)?;
             }
         }
 
@@ -485,6 +499,12 @@ pub struct RollbackGuard {
     store_origin: String,
     symlinks: Vec<pkg_store::SymlinkRecord>,
     armed: bool,
+}
+
+impl Default for RollbackGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RollbackGuard {
@@ -523,7 +543,8 @@ impl Drop for RollbackGuard {
             let _ = fs::remove_file(&s.fhs_path);
             if let Some(parent) = s.fhs_path.parent() {
                 if parent.exists() {
-                    let empty = parent.read_dir()
+                    let empty = parent
+                        .read_dir()
                         .map(|mut i| i.next().is_none())
                         .unwrap_or(false);
                     if empty {
@@ -607,41 +628,8 @@ impl HookRunner {
     }
 
     fn run_script(&self, script: &str, args: &[&str]) -> SpmResult<()> {
-        let mut child = Command::new("/bin/sh")
-            .arg("-e")
-            .arg(script)
-            .args(args)
-            .spawn()
-            .map_err(|e| SpmError::other(format!("Failed to spawn hook script: {e}")))?;
-
-        let now = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        return Ok(());
-                    } else {
-                        return Err(SpmError::command_failed(format!(
-                            "Hook script exited with status: {status}"
-                        )));
-                    }
-                }
-                Ok(None) => {
-                    if now.elapsed() > self.timeout {
-                        let _ = child.kill();
-                        return Err(SpmError::command_failed(
-                            "Hook script timed out",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => {
-                    return Err(SpmError::other(format!(
-                        "Failed to wait on hook script: {e}"
-                    )));
-                }
-            }
-        }
+        let text = std::fs::read_to_string(script)?;
+        scripts::run_script(&text, args.first().copied().unwrap_or("hook"))
     }
 }
 

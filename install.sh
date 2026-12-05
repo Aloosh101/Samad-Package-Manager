@@ -226,6 +226,12 @@ verify_checksum "$DL_SPM" "spm-${ARCH}"
 
 DL_SPMD=$(download "spmd-${ARCH}" "spmd (daemon)")
 verify_checksum "$DL_SPMD" "spmd-${ARCH}"
+DL_WORKER=$(download "spm-sandbox-worker-${ARCH}" "sandbox worker")
+verify_checksum "$DL_WORKER" "spm-sandbox-worker-${ARCH}"
+DL_RUNTIME=$(download "spm-runtime-worker-${ARCH}" "runtime worker")
+verify_checksum "$DL_RUNTIME" "spm-runtime-worker-${ARCH}"
+DL_SCRIPT=$(download "spm-script-worker-${ARCH}" "script compatibility worker")
+verify_checksum "$DL_SCRIPT" "spm-script-worker-${ARCH}"
 
 # ═══════════════════════════════════════════════════════════════════
 # Step 4 — Install
@@ -255,6 +261,9 @@ install_bin() {
 
 install_bin "$DL_SPM"  "spm"  "$BINDIR" "$SUDO"
 install_bin "$DL_SPMD" "spmd" "/usr/local/bin" "$SUDO"
+install_bin "$DL_WORKER" "spm-sandbox-worker" "/usr/local/bin" "$SUDO"
+install_bin "$DL_RUNTIME" "spm-runtime-worker" "/usr/local/bin" "$SUDO"
+install_bin "$DL_SCRIPT" "spm-script-worker" "/usr/local/bin" "$SUDO"
 
 # Symlink for sudo PATH (root mode)
 if [ -z "$USER_MODE" ] && [ ! -L /usr/bin/spm ]; then
@@ -333,7 +342,7 @@ setup_repos() {
   # 1. Standard open-source repos (Ubuntu + Fedora always)
   printf "${BLUE}│${NC}  Adding ${BOLD}Ubuntu${NC} (deb) repository...\n" >&2
   ${SUDO} spm repo add ubuntu --source deb \
-    --mirror http://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
+    --mirror https://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
     && ok "Ubuntu repo added (deb)" \
     || detail "Ubuntu repo skipped"
 
@@ -353,35 +362,21 @@ setup_repos() {
   case "${yn:-n}" in
     y|Y|yes|YES)
       ${SUDO} spm repo add ubuntu-nonfree --source deb \
-        --mirror http://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
+        --mirror https://archive.ubuntu.com/ubuntu >/dev/null 2>&1 \
         && ok "Ubuntu non-free added" \
         || detail "Ubuntu non-free skipped"
       ${SUDO} spm repo add rpmfusion-nonfree --source rpm \
-        --mirror https://mirrors.rpmfusion.org >/dev/null 2>&1 \
+        --mirror https://download1.rpmfusion.org/nonfree/fedora >/dev/null 2>&1 \
         && ok "RPM Fusion non-free added" \
         || detail "RPM Fusion skipped"
       printf "${BLUE}│${NC}\n" >&2
       ;;
   esac
 
-  # 3. Ask about stable vs latest
-  printf "${BLUE}│${NC}  ${BOLD}Prefer bleeding-edge (latest) or stable?${NC}\n" >&2
-  printf "${BLUE}│${NC}  ${DIM}latest  = Fedora/rpm first, fallback to Debian/deb${NC}\n" >&2
-  printf "${BLUE}│${NC}  ${DIM}stable = Debian/deb first, fallback to Fedora/rpm${NC}\n" >&2
-  printf "${BLUE}│${NC}  ${DIM}[sTABLE/latest]${NC} " >&2
-  read -r pref </dev/tty || pref="stable"
-  case "${pref:-stable}" in
-    l|L|latest|Latest|LATEST)
-      ${SUDO} spm config set preferred_source "dnf" >/dev/null 2>&1
-      ${SUDO} spm config set prefer_newest "true" >/dev/null 2>&1
-      ok "Source: ${BOLD}Fedora/rpm${NC} (latest — falls back to Debian/deb)"
-      ;;
-    *)
-      ${SUDO} spm config set preferred_source "apt" >/dev/null 2>&1
-      ${SUDO} spm config set prefer_newest "false" >/dev/null 2>&1
-      ok "Source: ${BOLD}Debian/deb${NC} (stable — falls back to Fedora/rpm)"
-      ;;
-  esac
+  # Channels, not package-format stereotypes, define release policies.
+  detail "Inspect configured channels with: spm repo list"
+  detail "Set priorities with: sudo spm repo priority NAME NUMBER (lower wins)"
+  detail "Select and save an application channel with: sudo spm install APP --repo NAME"
 
   printf "${BLUE}└─${NC}\n" >&2
 }
@@ -403,13 +398,10 @@ case "${service:-y}" in
     stop_spmd
     ;;
   *)
-    if command -v systemctl &>/dev/null; then
+    if [ -d /run/systemd/system ]; then
       ${SUDO} spm init --install-daemon >/dev/null 2>&1 \
         && ok "spmd systemd service installed" \
         || warn "systemd install failed — start spmd manually"
-      ${SUDO} systemctl enable --now spmd >/dev/null 2>&1 \
-        && ok "spmd service started and enabled" \
-        || detail "start manually: ${BOLD}sudo systemctl start spmd${NC}"
       # Temp spmd no longer needed
       stop_spmd
     else

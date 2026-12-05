@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 astech team
 
-use std::fs;
-
-use crate::error::{SpmError, SpmResult};
+use crate::error::SpmResult;
 use crate::types::RepoSource;
 
 use super::{SonameIndex, SonameProvider};
@@ -13,39 +11,31 @@ pub fn update_index(
     repo_name: &str,
     config: &crate::types::RepoConfig,
 ) -> SpmResult<()> {
-    let cache_path = crate::config::paths::repos_cache_dir()
-        .join("native")
-        .join(repo_name)
-        .join("repo-index.json");
-
-    if !cache_path.exists() {
-        return Err(SpmError::other(format!(
-            "Native repo index '{}' not found. Run spm update first.",
-            repo_name
-        )));
-    }
-
-    let content = fs::read_to_string(&cache_path)?;
-    let repo_index: crate::types::RepoIndex = serde_json::from_str(&content)?;
+    let mut repo_index = crate::config::repos::authenticated_repo_index(repo_name, config)?;
+    repo_index
+        .packages
+        .retain(|record| crate::package::candidate::supports_architecture(&record.architecture));
 
     let priority = config.effective_priority();
 
     for record in &repo_index.packages {
-        let provides_sonames: Vec<String> = if !record.provides_soname.is_empty() {
-            record.provides_soname.clone()
-        } else {
-            // Fallback: extract SONAME-like dependency names
-            record
-                .dependencies
-                .iter()
-                .filter(|d| {
-                    let d = d.trim();
-                    d.contains(".so.") || (d.starts_with("lib") && d.contains(".so"))
-                })
-                .map(|d| d.trim().to_string())
-                .collect()
-        };
-
+        index
+            .candidates
+            .push(crate::package::candidate::PackageCandidate {
+                repository: repo_name.into(),
+                name: record.name.clone(),
+                version: record.version.clone(),
+                architecture: record.architecture.clone(),
+                format: crate::types::PackageFormat::Sam,
+                path: record.filename.clone(),
+                digest_algorithm: "blake3".into(),
+                digest: record.hash.clone(),
+                size: record.size,
+                bases: config.url.clone().into_iter().collect(),
+            });
+    }
+    for record in &repo_index.packages {
+        let provides_sonames = record.provides_soname.clone();
         if provides_sonames.is_empty() {
             continue;
         }
@@ -61,18 +51,7 @@ pub fn update_index(
                     priority,
                 },
             );
-            let soname_requires: Vec<String> = record
-                .dependencies
-                .iter()
-                .filter(|d| {
-                    let d = d.trim();
-                    d.contains(".so.") || (d.starts_with("lib") && d.contains(".so"))
-                })
-                .map(|d| d.trim().to_string())
-                .collect();
-            if !soname_requires.is_empty() {
-                index.set_requires(soname, soname_requires);
-            }
+            index.set_requires(soname, record.dependencies.clone());
         }
     }
 

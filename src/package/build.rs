@@ -101,12 +101,14 @@ fn load_config(path: &Path) -> SpmResult<BuildConfig> {
 }
 
 fn convert_deps(raw: &[String]) -> Vec<crate::types::Dependency> {
-    raw.iter().map(|d| crate::types::Dependency {
-        name: d.clone(),
-        version: String::new(),
-        source: crate::types::DependencySource::System,
-        format: Some(crate::types::PackageFormat::Sam),
-    }).collect()
+    raw.iter()
+        .map(|d| crate::types::Dependency {
+            name: d.clone(),
+            version: String::new(),
+            source: crate::types::DependencySource::System,
+            format: Some(crate::types::PackageFormat::Sam),
+        })
+        .collect()
 }
 
 fn create_tar_from_files(root: &Path, files: &[String], install_dir: &str) -> SpmResult<String> {
@@ -128,15 +130,18 @@ fn create_tar_from_files(root: &Path, files: &[String], install_dir: &str) -> Sp
         }
 
         if src_path.is_dir() {
-            builder.append_dir_all(&dst_path, &src_path)
+            builder
+                .append_dir_all(&dst_path, &src_path)
                 .map_err(|e| SpmError::other(format!("Failed to add directory {src}: {e}")))?;
         } else {
-            builder.append_path_with_name(&src_path, &dst_path)
+            builder
+                .append_path_with_name(&src_path, &dst_path)
                 .map_err(|e| SpmError::other(format!("Failed to add file {src}: {e}")))?;
         }
     }
 
-    builder.finish()
+    builder
+        .finish()
         .map_err(|e| SpmError::other(format!("Failed to finish tar: {e}")))?;
 
     Ok(tar_path.to_string_lossy().to_string())
@@ -156,10 +161,12 @@ fn create_tar_from_dir(root: &Path, dir: &str, install_dir: &str) -> SpmResult<S
         .map_err(|e| SpmError::other(format!("Failed to create tar: {e}")))?;
     let mut builder = tar::Builder::new(file);
 
-    builder.append_dir_all(install_dir, &src_dir)
+    builder
+        .append_dir_all(install_dir, &src_dir)
         .map_err(|e| SpmError::other(format!("Failed to archive directory {dir}: {e}")))?;
 
-    builder.finish()
+    builder
+        .finish()
         .map_err(|e| SpmError::other(format!("Failed to finish tar: {e}")))?;
 
     Ok(tar_path.to_string_lossy().to_string())
@@ -190,16 +197,19 @@ fn create_scripts_tar(scripts_dir: &Path, output: &Path) -> SpmResult<()> {
         let entry = entry.map_err(|e| SpmError::other(format!("Dir entry error: {e}")))?;
         let path = entry.path();
         if path.is_file() {
-            let name = path.file_name()
+            let name = path
+                .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            builder.append_path_with_name(&path, &name)
+            builder
+                .append_path_with_name(&path, &name)
                 .map_err(|e| SpmError::other(format!("Failed to add script {name}: {e}")))?;
         }
     }
 
-    builder.finish()
+    builder
+        .finish()
         .map_err(|e| SpmError::other(format!("Failed to finish scripts tar: {e}")))?;
     Ok(())
 }
@@ -213,9 +223,7 @@ fn calculate_dir_size(root: &Path, files: &[String], _install_dir: &str) -> SpmR
         if src_path.is_dir() {
             total += dir_size(&src_path)?;
         } else if src_path.is_file() {
-            total += src_path.metadata()
-                .map(|m| m.len())
-                .unwrap_or(0);
+            total += src_path.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
 
@@ -228,22 +236,23 @@ fn dir_size(path: &Path) -> SpmResult<u64> {
         for entry in fs::read_dir(path)
             .map_err(|e| SpmError::other(format!("Failed to read dir {}: {e}", path.display())))?
         {
-            let entry = entry
-                .map_err(|e| SpmError::other(format!("Dir entry error: {e}")))?;
+            let entry = entry.map_err(|e| SpmError::other(format!("Dir entry error: {e}")))?;
             let path = entry.path();
             if path.is_dir() {
                 total += dir_size(&path)?;
             } else if path.is_file() {
-                total += entry.metadata()
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
     }
     Ok(total)
 }
 
-pub fn build_package(path: &Path, output: Option<&str>, sign_key: Option<&str>) -> SpmResult<String> {
+pub fn build_package(
+    path: &Path,
+    output: Option<&str>,
+    sign_key: Option<&str>,
+) -> SpmResult<String> {
     let root = find_config_dir(path)?;
     let config = load_config(&root)?;
 
@@ -264,7 +273,10 @@ pub fn build_package(path: &Path, output: Option<&str>, sign_key: Option<&str>) 
     };
 
     let pkg_name = if sign_key.is_some() {
-        format!("{}-{}.signed.sam", config.package.name, config.package.version)
+        format!(
+            "{}-{}.signed.sam",
+            config.package.name, config.package.version
+        )
     } else {
         format!("{}-{}.sam", config.package.name, config.package.version)
     };
@@ -272,6 +284,10 @@ pub fn build_package(path: &Path, output: Option<&str>, sign_key: Option<&str>) 
     let output_path = output
         .map(|o| PathBuf::from(o).join(&pkg_name))
         .unwrap_or_else(|| root.join(&pkg_name));
+
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
 
     let manifest = Manifest {
         name: config.package.name.clone(),
@@ -303,6 +319,10 @@ pub fn build_package(path: &Path, output: Option<&str>, sign_key: Option<&str>) 
         &output_path.to_string_lossy(),
     )?;
 
+    if let Some(key) = sign_key {
+        crate::package::sam::sign_archive(&output_path.to_string_lossy(), key)?;
+    }
+
     let _ = fs::remove_file(&data_tar);
     if let Some(ref meta) = meta_tar {
         let _ = fs::remove_file(meta);
@@ -316,9 +336,7 @@ pub fn run_build(path: &Path, output: Option<&str>, sign_key: Option<&str>) -> S
     let config = load_config(&root)?;
 
     if let Some(ref cmd) = config.build.command {
-        crate::output::step_warn(format!(
-            "Running build command as root: $ {cmd}"
-        ));
+        crate::output::step_warn(format!("Running build command as root: $ {cmd}"));
         let status = Command::new("sh")
             .args(["-c", cmd])
             .current_dir(&root)

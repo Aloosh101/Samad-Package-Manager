@@ -2,8 +2,6 @@
 // Copyright (C) 2026 astech team
 
 use std::fs;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
 
 use crate::config::paths;
 use crate::error::{SpmError, SpmResult};
@@ -12,13 +10,41 @@ pub mod desktop;
 
 pub fn list_sandboxes() -> SpmResult<()> {
     let sandbox_dir = paths::sandboxes_dir();
+    let environments = crate::package::environment::environments_dir();
+    let mut environment_count = 0;
+    if environments.is_dir() {
+        for entry in fs::read_dir(&environments)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let current = entry.path().join("current.json");
+            if current.is_file() {
+                let descriptor = crate::package::environment::load_descriptor(&current)?;
+                println!(
+                    "  {} ({:?}, {:?}{})",
+                    descriptor.application,
+                    descriptor.mode,
+                    descriptor.permissions,
+                    if entry.path().join("activation.json").exists() {
+                        ", repair required"
+                    } else {
+                        ""
+                    }
+                );
+                environment_count += 1;
+            }
+        }
+    }
     if !sandbox_dir.exists() {
-        println!("No sandboxes found");
+        if environment_count == 0 {
+            println!("No sandboxes found");
+        }
         return Ok(());
     }
 
     let entries = fs::read_dir(&sandbox_dir)?;
-    let mut count = 0;
+    let mut count = environment_count;
 
     for entry in entries {
         let entry = entry?;
@@ -45,131 +71,107 @@ pub fn list_sandboxes() -> SpmResult<()> {
 }
 
 pub fn run_in_sandbox(package: &str, command: &[String]) -> SpmResult<()> {
-    let sandbox_path = paths::sandbox_dir(package);
+    run_in_sandbox_scoped(package, command, None)
+}
 
-    if !sandbox_path.exists() {
+pub fn run_in_sandbox_scoped(package: &str, command: &[String], selected_scope: Option<crate::package::environment::scope::InstallScope>) -> SpmResult<()> {
+    if package.is_empty()
+        || package == "."
+        || package == ".."
+        || !package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    {
+        return Err(SpmError::sandbox("Invalid sandbox package name"));
+    }
+    if unsafe { libc::geteuid() } == 0 || unsafe { libc::getuid() } == 0 {
+        return Err(SpmError::sandbox(
+            "Sandbox user commands must run from an unprivileged worker",
+        ));
+    }
+    use crate::package::environment::scope::{InstallScope, ScopedApplication};
+    let uid = unsafe { libc::getuid() };
+    let scopes = match selected_scope {
+        Some(scope) => vec![scope],
+        None => vec![InstallScope::User { uid }, InstallScope::System],
+    };
+    for scope in scopes {
+        let app = ScopedApplication::new(scope, package)?;
+        let descriptor_path = crate::package::environment::scope::descriptor_path(&app)?;
+        if descriptor_path.exists() {
+            let descriptor = crate::package::environment::load_descriptor(&descriptor_path)?;
+            let argv: Vec<std::ffi::OsString> = command.iter().map(Into::into).collect();
+            let status = crate::package::environment::launch::exec_scoped_environment(&app, &descriptor, &argv)?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(SpmError::command_failed(format!("Application exited with {status}")))
+            };
+        }
+    }
+    if selected_scope.is_some() {
+        return Err(SpmError::sandbox(format!("Application '{package}' is not installed in the selected scope")));
+    }
+    let sandbox_path = paths::sandbox_dir(package);
+    if !sandbox_path.is_dir() {
         return Err(SpmError::sandbox(format!(
             "Sandbox for '{package}' not found. Install with --sandbox first."
         )));
     }
-
-    // 1. PID namespace — children become PID 1 in their own tree
-    //    Check availability by reading /proc/self/ns/pid instead of unshare
-    let has_pid_ns = std::path::Path::new("/proc/self/ns/pid").exists();
-    if !has_pid_ns {
-        tracing::debug!("PID namespace unavailable for sandbox");
-    }
-
-    let usr_dir = sandbox_path.join("usr");
-
-    // Build PATH: sandbox bins first, then system paths
-    let sandbox_bin = usr_dir.join("bin");
-    let sandbox_games = usr_dir.join("games");
-    let mut path_entries = Vec::new();
-    if sandbox_bin.exists() {
-        path_entries.push(sandbox_bin.to_string_lossy().to_string());
-    }
-    if sandbox_games.exists() {
-        path_entries.push(sandbox_games.to_string_lossy().to_string());
-    }
-    path_entries.push("/usr/local/bin".to_string());
-    path_entries.push("/usr/bin".to_string());
-    path_entries.push("/bin".to_string());
-    let new_path = path_entries.join(":");
-
-    // Build LD_LIBRARY_PATH
-    let sandbox_lib = usr_dir.join("lib");
-    let sandbox_lib64 = usr_dir.join("lib64");
-    let mut ld_entries = Vec::new();
-    if sandbox_lib.exists() {
-        ld_entries.push(sandbox_lib.to_string_lossy().to_string());
-    }
-    if sandbox_lib64.exists() {
-        ld_entries.push(sandbox_lib64.to_string_lossy().to_string());
-    }
-    let new_ld_lib = if ld_entries.is_empty() {
-        None
+    let requested = command.first().map(String::as_str).unwrap_or("/bin/sh");
+    let mapped;
+    let executable = if command.is_empty() {
+        requested
     } else {
-        Some(ld_entries.join(":"))
-    };
-
-    let (cmd, cmd_args) = if command.is_empty() {
-        if unsafe { libc::getuid() } == 0 {
-            tracing::warn!(
-                "Running interactive shell as root in sandbox. Namespace isolation active."
-            );
+        let requested_path = std::path::Path::new(requested);
+        let candidates: Vec<_> = if requested_path.is_absolute() {
+            vec![sandbox_path.join(requested_path.strip_prefix("/").unwrap())]
+        } else {
+            ["usr/bin", "bin", "usr/sbin", "sbin"]
+                .iter()
+                .map(|dir| sandbox_path.join(dir).join(requested))
+                .collect()
+        };
+        mapped = candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                SpmError::sandbox(
+                    "Executable is not present in the legacy sandbox; migrate its environment",
+                )
+            })?;
+        if !mapped
+            .canonicalize()?
+            .starts_with(sandbox_path.canonicalize()?)
+        {
+            return Err(SpmError::sandbox(
+                "Legacy executable escapes its sandbox payload",
+            ));
         }
-        ("/bin/sh".to_string(), vec![] as Vec<String>)
-    } else {
-        (command[0].clone(), command[1..].to_vec())
+        mapped
+            .to_str()
+            .ok_or_else(|| SpmError::sandbox("Non-UTF8 executable path"))?
     };
-
-    let mut child = Command::new(&cmd);
-    child
-        .args(&cmd_args)
-        .env("PATH", &new_path);
-    if let Some(ref ld_lib) = new_ld_lib {
-        child.env("LD_LIBRARY_PATH", ld_lib);
+    let args: Vec<&str> = command.iter().skip(1).map(String::as_str).collect();
+    let bin = sandbox_path.join("usr/bin");
+    let libraries = [sandbox_path.join("usr/lib"), sandbox_path.join("usr/lib64")];
+    let builder =
+        crate::package::sandbox::SandboxBuilder::new(crate::package::sandbox::SandboxLevel::Strict)
+            .set_env("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()))
+            .set_env(
+                "LD_LIBRARY_PATH".into(),
+                std::env::join_paths(libraries)
+                    .map_err(|e| SpmError::sandbox(e.to_string()))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+    let output = builder.spawn(executable, &args)?.wait()?;
+    if !output.status.success() {
+        return Err(SpmError::command_failed(format!(
+            "Sandbox command exited with {}",
+            output.status
+        )));
     }
-
-    // 2–4: Security isolation in pre_exec (after fork, before exec)
-    #[allow(unused_unsafe)]
-    unsafe {
-        child.pre_exec(|| {
-            use crate::package::sandbox::namespaces;
-
-            // Mount namespace
-            if unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0 {
-                unsafe {
-                    libc::mount(
-                        std::ptr::null(),
-                        b"/\0".as_ptr() as *const libc::c_char,
-                        std::ptr::null(),
-                        libc::MS_PRIVATE | libc::MS_REC,
-                        std::ptr::null(),
-                    );
-                    libc::mount(
-                        b"tmpfs\0".as_ptr() as *const libc::c_char,
-                        b"/tmp\0".as_ptr() as *const libc::c_char,
-                        b"tmpfs\0".as_ptr() as *const libc::c_char,
-                        0,
-                        std::ptr::null(),
-                    );
-                    libc::mount(
-                        std::ptr::null(),
-                        b"/\0".as_ptr() as *const libc::c_char,
-                        std::ptr::null(),
-                        libc::MS_REMOUNT | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    );
-                }
-            }
-            unsafe { libc::unshare(libc::CLONE_NEWNET); }
-            if unsafe { libc::unshare(libc::CLONE_NEWUTS) } == 0 {
-                unsafe {
-                    libc::sethostname(
-                        b"sandbox\0".as_ptr() as *const libc::c_char,
-                        7,
-                    );
-                }
-            }
-
-            // Apply additional security measures from the package sandbox
-            namespaces::set_no_new_privs()?;
-            namespaces::drop_all_capabilities()?;
-            namespaces::set_rlimits()?;
-
-            Ok(())
-        });
-    }
-
-    let status = child.status()
-        .map_err(|e| SpmError::command_failed(format!("Failed to execute '{cmd}': {e}")))?;
-
-    if !status.success() {
-        return Err(SpmError::command_failed(format!("'{cmd}' exited with status: {}", status)));
-    }
-
     Ok(())
 }
 
@@ -183,7 +185,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         let msg = format!("{}", err);
-        assert!(msg.contains("not found"));
+        assert!(msg.contains("not found") || msg.contains("unprivileged worker"));
     }
 
     #[test]

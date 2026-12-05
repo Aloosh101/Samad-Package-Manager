@@ -39,39 +39,75 @@ fn find_orphans_internal() -> SpmResult<()> {
         return Ok(());
     }
 
-    let all_names: HashSet<String> = installed.iter().map(|p| p.name.clone()).collect();
-    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
-
+    let mut graph = HashMap::new();
+    let mut automatic = HashSet::new();
+    let mut roots = Vec::new();
     for pkg in &installed {
-        if let Some(ref manifest_json) = pkg.manifest {
-            if let Ok(manifest) = serde_json::from_str::<Manifest>(manifest_json) {
-                for dep in &manifest.dependencies {
-                    if all_names.contains(&dep.name) {
-                        dependents.entry(dep.name.clone())
-                            .or_default()
-                            .push(pkg.name.clone());
-                    }
+        let id = PackageId {
+            candidate: None,
+            source_repo: None,
+            name: pkg.name.clone(),
+            format: pkg.format.clone(),
+            version: pkg.version.clone(),
+        };
+        if db::get_install_reason(&conn, &id)? == Some(true) {
+            automatic.insert(pkg.name.clone());
+        } else {
+            roots.push(pkg.name.clone());
+        }
+        if let Some(json) = &pkg.manifest {
+            let manifest: Manifest = match serde_json::from_str(json) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(SpmError::other(format!(
+                        "Cannot determine orphans: invalid manifest for {}: {error}",
+                        pkg.name
+                    )));
                 }
+            };
+            graph.insert(
+                pkg.name.clone(),
+                manifest
+                    .dependencies
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            // Missing dependency metadata can hide a reference to any automatic package.
+            println!(
+                "  Cannot determine orphans: {} has no dependency manifest.",
+                pkg.name
+            );
+            return Ok(());
+        }
+    }
+    let orphans = unreachable_automatic(&graph, &automatic, roots);
+    for name in &orphans {
+        println!("  {name} - automatic package unreachable from manual or unknown roots");
+    }
+    if orphans.is_empty() {
+        println!("  No orphan packages found.");
+    }
+    Ok(())
+}
+
+fn unreachable_automatic(
+    graph: &HashMap<String, Vec<String>>,
+    automatic: &HashSet<String>,
+    mut pending: Vec<String>,
+) -> Vec<String> {
+    let mut reached = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if reached.insert(name.clone()) {
+            if let Some(deps) = graph.get(&name) {
+                pending.extend(deps.iter().cloned());
             }
         }
     }
-
-    let mut orphans_found = false;
-    for pkg in &installed {
-        let deps = dependents.get(&pkg.name);
-        let dep_count = deps.map(|v| v.len()).unwrap_or(0);
-
-        if dep_count == 0 && pkg.name != "spm" {
-            println!("  {} {} - no other package depends on it", pkg.name, pkg.version);
-            orphans_found = true;
-        }
-    }
-
-    if !orphans_found {
-        println!("  No orphan packages found.");
-    }
-
-    Ok(())
+    let mut result: Vec<_> = automatic.difference(&reached).cloned().collect();
+    result.sort();
+    result
 }
 
 pub fn find_conflicts() -> SpmResult<()> {
@@ -80,113 +116,54 @@ pub fn find_conflicts() -> SpmResult<()> {
 }
 
 fn find_conflicts_internal() -> SpmResult<()> {
-    let mut file_owners: HashMap<String, Vec<String>> = HashMap::new();
-
-    let entries = fs::read_dir("/usr/bin").ok();
-    if let Some(entries) = entries {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() || path.is_symlink() {
-                let path_str = path.to_string_lossy().to_string();
-                // Check dpkg info list files for ownership
-                let info_dir = Path::new("/var/lib/dpkg/info");
-                if info_dir.is_dir() {
-                    if let Ok(info_entries) = fs::read_dir(info_dir) {
-                        for ie in info_entries.flatten() {
-                            let ip = ie.path();
-                            if ip.extension().and_then(|e| e.to_str()) == Some("list") {
-                                if let Ok(content) = fs::read_to_string(&ip) {
-                                    if content.lines().any(|l| l.trim() == path_str) {
-                                        if let Some(stem) = ip.file_stem().map(|s| s.to_string_lossy().to_string()) {
-                                            file_owners.entry(path_str.clone())
-                                                .or_default()
-                                                .push(stem);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    let owners = read_file_owners(Path::new("/var/lib/dpkg/info"))?;
+    let mut found = false;
+    for (path, packages) in owners {
+        if packages.len() > 1 {
+            println!(
+                "  File conflict: {path} owned by {}",
+                packages.into_iter().collect::<Vec<_>>().join(", ")
+            );
+            found = true;
         }
     }
-
-    let mut conflicts_found = false;
-    for (file_path, owners) in &file_owners {
-        if owners.len() > 1 {
-            println!("  Conflict: {} owned by:", file_path);
-            for owner in owners {
-                println!("    - {}", owner);
-            }
-            conflicts_found = true;
-        }
-    }
-
-    let lib_conflicts = find_soname_conflicts();
-    for (lib, owners) in &lib_conflicts {
-        if owners.len() > 1 {
-            println!("  SONAME conflict: {} used by:", lib);
-            for owner in owners {
-                println!("    - {}", owner);
-            }
-            conflicts_found = true;
-        }
-    }
-
-    if !conflicts_found {
+    // Different ABI versions and loader search directories may legitimately share
+    // library names. Only identical owned paths constitute a file conflict.
+    if !found {
         println!("  No file conflicts detected.");
     }
-
     Ok(())
 }
 
-fn find_soname_conflicts() -> HashMap<String, Vec<String>> {
-    let mut conflicts: HashMap<String, Vec<String>> = HashMap::new();
-    let lib_dirs = ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"];
-
-    for lib_dir in &lib_dirs {
-        let path = Path::new(lib_dir);
-        if !path.exists() {
+fn read_file_owners(
+    info_dir: &Path,
+) -> SpmResult<HashMap<String, std::collections::BTreeSet<String>>> {
+    let mut owners: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let entries = match fs::read_dir(info_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(owners),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("list") {
             continue;
         }
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".so") || name.contains(".so.") {
-                        let soname = name
-                            .split_once(".so")
-                            .map(|(base, _)| format!("{}.so", base))
-                            .unwrap_or_else(|| name.to_string());
-
-                        // Check dpkg info list files
-                        let info_dir = Path::new("/var/lib/dpkg/info");
-                        if info_dir.is_dir() {
-                            if let Ok(info_entries) = fs::read_dir(info_dir) {
-                                for ie in info_entries.flatten() {
-                                    let ip = ie.path();
-                                    if ip.extension().and_then(|e| e.to_str()) == Some("list") {
-                                        if let Ok(content) = fs::read_to_string(&ip) {
-                                            if content.lines().any(|l| l.trim() == p.to_string_lossy()) {
-                                                if let Some(stem) = ip.file_stem().map(|s| s.to_string_lossy().to_string()) {
-                                                    conflicts.entry(soname.clone())
-                                                        .or_default()
-                                                        .push(stem);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        let package = path
+            .file_stem()
+            .ok_or_else(|| SpmError::other("Invalid dpkg list filename"))?
+            .to_string_lossy()
+            .into_owned();
+        for line in fs::read_to_string(&path)?.lines() {
+            if line.starts_with("/usr/bin/") || line.contains(".so") {
+                owners
+                    .entry(line.to_owned())
+                    .or_default()
+                    .insert(package.clone());
             }
         }
     }
-
-    conflicts
+    Ok(owners)
 }
 
 fn find_dependency_cycles_internal() -> SpmResult<()> {
@@ -199,7 +176,8 @@ fn find_dependency_cycles_internal() -> SpmResult<()> {
     for pkg in &installed {
         if let Some(ref manifest_json) = pkg.manifest {
             if let Ok(manifest) = serde_json::from_str::<Manifest>(manifest_json) {
-                let deps: Vec<String> = manifest.dependencies
+                let deps: Vec<String> = manifest
+                    .dependencies
                     .iter()
                     .filter(|d| all_names.contains(&d.name))
                     .map(|d| d.name.clone())
@@ -213,7 +191,9 @@ fn find_dependency_cycles_internal() -> SpmResult<()> {
     let mut cycles_found = false;
 
     for pkg in &installed {
-        if !visited.contains(&pkg.name) && has_cycle(&pkg.name, &deps_map, &mut visited, &mut vec![]) {
+        if !visited.contains(&pkg.name)
+            && has_cycle(&pkg.name, &deps_map, &mut visited, &mut vec![])
+        {
             println!("  Cycle detected involving: {}", pkg.name);
             cycles_found = true;
         }
@@ -265,29 +245,41 @@ pub fn trace_binary(path: &str) -> SpmResult<()> {
     let deps = integration::elf::get_dynamic_dependencies(binary_path)?;
 
     if deps.is_empty() {
-        println!("  No dynamic dependencies (statically linked)");
+        println!("  No DT_NEEDED entries (this alone does not establish static linking)");
         return Ok(());
     }
 
-    println!("  Needed libraries:");
+    println!(
+        "  Needed libraries (candidate paths only; loader RPATH/RUNPATH, cache and environment are not simulated):"
+    );
+    let mut missing = false;
     for lib in &deps {
         let resolved = resolve_library_path(lib);
         match resolved {
             Some(full_path) => println!("    {} -> {}", lib, full_path),
             None => {
-                let suggestion = suggest_package_for_lib(lib);
-                println!("    {} -> NOT FOUND (Try: apt install {} or dnf install {})", lib, suggestion, suggestion);
+                missing = true;
+                println!("    {lib} -> no candidate in standard directories");
             }
         }
     }
 
+    if missing {
+        return Err(SpmError::other(
+            "Some dependencies have no standard-directory candidate; use the platform loader to verify resolution.",
+        ));
+    }
     Ok(())
 }
 
 fn resolve_library_path(lib: &str) -> Option<String> {
     let lib_paths = [
-        "/usr/lib", "/usr/lib64", "/lib", "/lib64",
-        "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
     ];
     for dir in &lib_paths {
         let candidate = Path::new(dir).join(lib);
@@ -298,6 +290,7 @@ fn resolve_library_path(lib: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn suggest_package_for_lib(lib: &str) -> String {
     let lib_lower = lib.to_lowercase();
     let name = lib_lower
@@ -333,6 +326,47 @@ fn suggest_package_for_lib(lib: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_rejects_non_elf_instead_of_claiming_static_linkage() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), b"#!/bin/sh\necho hello\n").unwrap();
+        assert!(trace_binary(file.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn orphan_detection_preserves_root_dependencies_and_finds_detached_cycles() {
+        let graph = HashMap::from([
+            ("manual".into(), vec!["needed".into()]),
+            ("needed".into(), vec![]),
+            ("a".into(), vec!["b".into()]),
+            ("b".into(), vec!["a".into()]),
+        ]);
+        let automatic = HashSet::from(["needed".into(), "a".into(), "b".into()]);
+        assert_eq!(
+            unreachable_automatic(&graph, &automatic, vec!["manual".into()]),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn file_owners_deduplicate_packages_and_preserve_abi_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("one.list"),
+            "/usr/lib/libx.so.1\n/usr/lib/libx.so.1\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("two.list"), "/usr/lib/libx.so.2\n").unwrap();
+        let owners = read_file_owners(dir.path()).unwrap();
+        assert_eq!(owners["/usr/lib/libx.so.1"].len(), 1);
+        assert_eq!(owners["/usr/lib/libx.so.2"].len(), 1);
+        fs::write(dir.path().join("three.list"), "/usr/lib/libx.so.1\n").unwrap();
+        assert_eq!(
+            read_file_owners(dir.path()).unwrap()["/usr/lib/libx.so.1"].len(),
+            2
+        );
+    }
 
     #[test]
     fn test_has_cycle_no_cycle() {

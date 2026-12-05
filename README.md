@@ -1,7 +1,9 @@
 # SPM — Samad Package Manager
 
+**Your System. Your Packages. Your Freedom.**
+
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.5-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/rustc-2021+-orange" alt="Rust Edition">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/status-beta-green" alt="Status">
@@ -12,7 +14,10 @@
 > *"Good artists copy; great artists steal."* — Picasso  
 > *"Don't reinvent the wheel. Make it better, faster, and more efficient."*
 
-SPM does not try to compete with apt, dnf, or Nix. It steals their best ideas and delivers a whole greater than the sum of its parts.
+SPM manages applications built for distributions such as Debian, Ubuntu, Fedora and openSUSE through its native metadata, verification and archive pipeline. Compatibility depends on the selected build and its runtime requirements.
+
+See [package scripts and explicit local exceptions](docs/script-compatibility.md)
+for private lifecycle execution and the separate archive/host-script opt-ins.
 
 SPM manages packages from `.deb`, `.rpm`, and its native `.sam` formats through a single CLI, backed by a BLAKE3 content-addressed store, PubGrub dependency resolution, Linux namespace sandboxing, and a Unix-socket daemon with `SO_PEERCRED` kernel-level authentication.
 
@@ -34,6 +39,7 @@ This auto-detects your architecture and installs the pre-built binary. No Rust t
 |-------|------|
 | Installation & setup | [docs/installation.md](docs/installation.md) |
 | Architecture overview | [docs/architecture.md](docs/architecture.md) |
+| Illustrated DEB/RPM installation and library sharing | [English](docs/package-installation-flow.md) · [العربية](docs/package-installation-flow.ar.md) |
 | Principles & philosophy | [docs/principles.md](docs/principles.md) |
 | Usage & commands | [docs/usage.md](docs/usage.md) |
 | Contributing | [docs/contributing.md](docs/contributing.md) |
@@ -44,32 +50,32 @@ This auto-detects your architecture and installs the pre-built binary. No Rust t
 
 | Capability | Status |
 |---|---|
-| `.deb` / `.rpm` / `.sam` extraction (pure Rust, no external tools) | ✅ |
+| In-process `.deb` / `.rpm` / `.sam` extraction | Validated in-process parsers; unsupported inputs fail explicitly |
 | BLAKE3 content-addressed store with deduplication | ✅ |
-| PubGrub SAT dependency solver with TTL cache | ✅ |
-| Linux namespace sandboxing (PID / Mount / Network / UTS) | ✅ |
-| Seccomp BPF syscall filtering | ✅ |
-| Landlock / Cgroup v2 integration | ✅ |
-| Ed25519 signature + SHA256 verification | ✅ |
+| PubGrub dependency solver with TTL cache | Exact provider metadata, version checks and shared transaction paths |
+| Linux namespace sandboxing | Unprivileged worker; kernel support required |
+| Seccomp BPF syscall filtering | Enforced by Strict/Full worker |
+| Landlock / Cgroup v2 integration | Strict Landlock; Full requires delegated cgroup v2 |
+| Ed25519 signature + SHA256 verification | Payload-bound SAM signatures and authenticated repository metadata |
 | SO_PEERCRED daemon authentication | ✅ |
-| Transaction-based atomic install with rollback | ✅ |
-| File conflict detection + resolution | ✅ |
-| No dependency on system package managers (dpkg/rpm/apt/dnf) | ✅ |
-| Cross-distro install (`.deb` on Fedora, `.rpm` on Debian) | ✅ |
+| Transaction-based install with rollback | Durable filesystem journals + SQL commit markers; script side effects may require repair |
+| File conflict detection + resolution | Foreign ownership protected; scoped cooperative guardian handoff |
+| Extraction without dpkg/rpm commands | Implemented; host integration is separate |
+| Cross-distro install (`.deb` on Fedora, `.rpm` on Debian) | Experimental |
 | Thin-client daemon architecture (`spm` → socket → `spmd`) | ✅ |
 | Self-update (`spm self-update`) | ✅ |
-| Offline LAN distribution via daemon socket | ✅ |
-| Btrfs snapshot integration | ✅ |
-| Shell completions (bash/zsh/fish) | ✅ |
+| Offline LAN distribution | Planned; local Unix socket is not LAN transport |
+| Btrfs snapshot integration | Offline recovery staging; no live root replacement |
+| Shell completions (bash/zsh/fish) | `spm completions bash/zsh/fish` |
 | Systemd socket activation | ✅ |
-| Sandbox list / run (`spm sandbox`) | ✅ |
+| Sandbox list / run (`spm sandbox`) | Requires installed `spm-sandbox-worker` and supported Linux isolation |
 | Hardware detection (`spm detect`) | ✅ |
-| Package build (`spm build`) | ✅ |
+| Package build (`spm build`) | SAM payload signing implemented |
 | Package conversion (`spm install --convert-only`) | ✅ |
 | `.sam` native format packaging | ✅ |
 | Repository signing (Ed25519) | ✅ |
 | Integrity check (`spm fsck`) | ✅ |
-| System sync (`spm sync`) | ✅ |
+| External discovery (`spm sync`) | Bounded filesystem observations; separate inventory, no execution or package adoption |
 | Process deleted-libs check (`spm ps`) | ✅ |
 
 ---
@@ -107,7 +113,7 @@ sudo spmd                           # Start the daemon (required for all operati
 
 ### Requirements
 
-- Rust 1.75+ (MSRV)
+- Rust 1.92+ (required by the locked dependencies)
 - Linux kernel 5.10+ (for full sandbox features)
 - SQLite 3.x (bundled, no system dep)
 - systemd (optional, for socket activation / daemon service)
@@ -155,19 +161,96 @@ See [docs/architecture.md](docs/architecture.md) for a full breakdown.
 cargo check                # No codegen
 cargo build                # Debug build
 cargo build --release
-cargo test --lib           # Unit tests (482+)
+cargo test --offline --locked -j1  # Ordinary suite; privileged fixtures are separate
 cargo test --lib -- --nocapture  # With stdout
-cargo clippy --no-deps     # No warnings
+cargo clippy --offline --locked -j1 --all-targets -- -D warnings
 ```
 
 ---
 
 ## Project Status
 
-SPM is in **beta** (v0.3.5). The core feature set is complete: all 27+ package
-operations (install, remove, update, upgrade, search, info, files, history,
-sandbox, repo management, analysis, self-update, and more) work through the
-spmd daemon across 5 architectures (x86_64, aarch64, armv7, i686, riscv64).
+SPM is an **experimental beta** (local v0.4.0). Package-management operations and the
+client/daemon architecture are implemented, but transactional recovery, trust
+verification, dependency enforcement and sandbox integration still have known
+gaps. Cross-distribution and architecture coverage is not a production-safety
+guarantee. See [hardening status](docs/hardening-status.md) for implemented
+protections, compatibility changes and remaining work.
+
+### Current local v0.4.0 — Capabilities and managed runtimes
+
+The version was deliberately renamed to `0.4.0` for this local build; it includes
+work implemented after the historical 0.4.5 installation. This does not publish or
+replace GitHub release assets. Historical version headings below are retained.
+
+- RPM package and virtual capabilities retain version ranges, architectures and actual providers.
+- Managed roots resolve absolute links across package objects and bind compatible shared libraries read-only.
+- Bounded native initialization records application links, desktop/MIME integration and deferred Chromium runtime requirements.
+- System publication/removal uses ownership records and filesystem journals tied to database commit decisions. Removal/purge show a plan and require confirmation; `install --no-refresh` uses authenticated cached metadata without mirror refresh.
+- Personal application activation remains disabled; unsupported script/runtime adapters block explicitly. Library availability does not grant root scripts or application permissions.
+- See [implementation limits](docs/capability-runtime-implementation-2026-12-05.md) and [verification results](docs/verification-2026-12-05-capability-runtime.md). Available tests passed; the full MVP acceptance plan remains open.
+
+### v0.4.5 — Explicit exceptions and private script compatibility
+
+- Local paths are resolved before daemon dispatch; local archive verification uses a private byte snapshot.
+- Missing-signature consent and uncontained host-script consent are separate, digest-bound typed decisions.
+- Fresh Debian environments can retain an unsupported-script request for one bounded private attempt, with inspection, cancellation and explicit renewal.
+- Five-binary bundles include the dedicated script worker; general compatibility has documented platform/helper/lifecycle limits.
+
+### v0.4.4 — Repository channels and external discovery
+
+- Select application sources with `--repo`; default choices use configured channel priorities.
+- Installed applications retain their source across upgrades; explicit channel changes show prior/new builds and downgrade warnings.
+- `sync` now discovers desktop applications and executable candidates in accessible paths, without reading system package databases or adopting ownership.
+- Previous family/version-selection switches and global source preferences are removed.
+
+### v0.4.3 — Application environments (experimental)
+
+- Shared immutable dependencies, inspected host/private library selection and English batch recommendations.
+- Desktop launchers, independent resource limits, recoverable activation and environment-preserving upgrades.
+- Restricted and Strict currently share one conservative policy. Steam GUI support and automatic generation retirement remain unverified or unsupported; see [application environments](docs/application-environments.md).
+
+### v0.4.2 — Native maintainer actions and verified handoff
+
+- Compile supported shell syntax into native account, directory, service and linker-cache actions; unknown operations fail whole-batch preflight.
+- Bind service actions to units shipped by the same package, and prevent host actions from user/sandbox installs.
+- Persist native action progress with explicit recovery through `spm native-actions`.
+- Guardian can finalize a verified externally started systemd service invocation; failed or unverifiable outcomes preserve recovery evidence.
+
+### v0.4.1 — Native execution boundary and search catalog
+
+- Guardian no longer launches native package managers; explicit frozen-cgroup attachment preserves transaction approval and reconciliation.
+- Unknown maintainer scripts and unsupported RPM transaction/trigger phases fail preflight; no shell or package-engine fallback.
+- Native machine/PCI inspection, D-Bus service control, and content-addressed ELF application launchers.
+- Search uses authenticated package catalogs without rebuilding the SONAME index for every RPM repository; results retain source, version and architecture.
+- Release bundles include both sandbox and runtime workers, with journaled four-binary self-update.
+
+### v0.4.0 — Independent Artifact Pipeline
+
+- Exact authenticated archive candidates flow from resolution to installation, with digest-addressed caching and verification before publication.
+- Shared downloads for DEB, RPM and SAM; HTTPS mirrorlist/metalink discovery and measured mirror failover.
+- Embedded RPM signature checks use Sequoia without invoking external engines. HTTPS metalink metadata authentication is an explicit policy, distinct from signed metadata.
+- Repository-scoped key import: `spm repo trust-key NAME FILE --fingerprint FULL_FINGERPRINT`.
+- CLI color policy: `--color auto|always|never`, with NO_COLOR and redirected output support.
+- A Linux bubblewrap integration test covers signed DEB/RPM/SAM refresh, search, install, execution, upgrade and removal without external package managers or GPG executables.
+- See [independence support and limits](docs/independent-engine.md); this does not guarantee arbitrary cross-distribution scripts or applications are compatible.
+
+### v0.3.7 — Live Progress and Update Control
+
+- Progress streams live from blocking workers through request-specific channels.
+- Terminal downloads use a cleared, reusable line with a bar, file name, file count, speed and estimated time; redirected output uses ordinary lines.
+- `Ctrl+C` detaches the viewer. `spm update --watch` reconnects; `--status` shows the operation state; `--cancel` requests cancellation.
+- `sudo spm update --force` cancels the preceding refresh and waits for it to stop before starting another. It never removes a live lock.
+- The originating sudo user or root may watch/cancel the update. Operation history is limited to the current daemon session.
+- Debian/RPM indexes reuse cached compressed bytes only when newly authenticated metadata binds their exact checksums. Downloads name Packages versus Contents explicitly.
+
+### v0.3.6 — Repository Diagnostics and Recovery
+
+- `spm repo doctor` checks configuration, authenticated caches, and signed mirror metadata.
+- `sudo spm repo doctor --fix` recovers legacy temporary filenames without enabling explicitly disabled repositories.
+- `sudo spm repo enable NAME` / `disable NAME` manage an explicit `enabled` setting.
+- Refresh and repair operations cannot overlap; failed downloads retain the previous cache generation.
+- Debian and RPM mirrors fall back only through the same signature and checksum checks.
 
 ### v0.3.5 — Pre-install Conflict Detection
 - **Physical path scan before download**: checks `/usr/bin`, `/bin`, `/usr/local/bin`, `/usr/sbin`, `/sbin`, `/opt`, `/usr/games`, `~/.local/bin`, `~/bin` for existing files matching the package name
@@ -217,3 +300,7 @@ Funding-platform links will be published when available.
 <p align="center">
   Built with <a href="https://opencode.ai">opencode</a>
 </p>
+
+### Application environments
+
+See [application environments](docs/application-environments.md) for batch recommendations, shared dependency objects, desktop launching, recovery and current compatibility limitations.

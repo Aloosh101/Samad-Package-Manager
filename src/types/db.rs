@@ -33,10 +33,19 @@ pub struct Transaction {
 
 impl Transaction {
     pub fn package_ids(&self) -> Vec<super::PackageId> {
-        self.packages.iter()
-            .filter_map(|s| super::PackageId::from_str(s).or_else(|| {
-                Some(super::PackageId { name: s.clone(), format: super::PackageFormat::Sam, version: String::new() })
-            }))
+        self.packages
+            .iter()
+            .filter_map(|s| {
+                super::PackageId::from_str(s).or_else(|| {
+                    Some(super::PackageId {
+                        candidate: None,
+                        source_repo: None,
+                        name: s.clone(),
+                        format: super::PackageFormat::Sam,
+                        version: String::new(),
+                    })
+                })
+            })
             .collect()
     }
 

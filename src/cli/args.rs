@@ -5,26 +5,113 @@ use clap::{Parser, Subcommand};
 use std::io::{IsTerminal, Write};
 
 use crate::cli::client;
-use crate::config::repos;
 use crate::error::{SpmError, SpmResult};
-use crate::package::install;
 
 #[derive(Parser, Debug)]
 #[command(name = "spm", version = env!("CARGO_PKG_VERSION"), about = "Samad Package Manager")]
 pub struct SpmArgs {
+    /// Color policy; auto respects NO_COLOR, TERM=dumb and redirected output
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    pub color: crate::output::ColorMode,
     #[command(subcommand)]
     pub command: SpmCommand,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SpmCommand {
-    /// Install a package (i)
-    #[command(alias = "i",
-        after_help = "Examples:\n  spm install nginx               Install from repos\n  spm install ./pkg.deb            Install local .deb\n  spm install --sandbox nginx      Sandboxed install\n  spm install --smart nginx        RPATH library isolation\n  spm install -y nginx             Non-interactive\n  spm install --replace nginx      Reinstall or replace conflicts\n  spm install --stable-debian nginx  Stable from Debian repos\n  spm install --newest-redhat nginx  Newest from RedHat repos\n  spm install --prefer-newest nginx  Prefer newest regardless of distro"
+    /// Inspect and explicitly authorize private package lifecycle compatibility
+    Scripts {
+        #[command(subcommand)]
+        command: super::scripts::ScriptCommand,
+    },
+    /// Inspect durable guardian and filesystem recovery records
+    GuardStatus { id: Option<String> },
+    /// Acknowledge manual reconciliation; retains recovery evidence and backups
+    GuardRepair {
+        id: Option<String>,
+        #[arg(long, conflicts_with = "guardian_journal")]
+        normal_journal: bool,
+        #[arg(long, conflicts_with = "normal_journal")]
+        guardian_journal: bool,
+        #[arg(long)]
+        note: String,
+        #[arg(long)]
+        acknowledge_reconciled: bool,
+    },
+    /// Inspect or explicitly recover durable native maintainer actions (root)
+    NativeActions {
+        #[arg(long, conflicts_with = "acknowledge")]
+        retry: Option<String>,
+        /// Acknowledge only after manually reconciling the recorded effects
+        #[arg(long, requires = "note")]
+        acknowledge: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Attach to a user-started frozen external transaction; never launches it
+    GuardAttach {
+        /// Observe an externally started retained systemd service invocation
+        #[arg(long)]
+        unit: Option<String>,
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        cgroup: std::path::PathBuf,
+        #[arg(long)]
+        plan: std::path::PathBuf,
+        /// Confirm this transaction has not begun mutation
+        #[arg(long)]
+        before_mutation: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Retired launch interface: returns a migration error without executing a manager
+    Guard {
+        /// JSON object with packages and normalized absolute files arrays
+        #[arg(long)]
+        plan: String,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Legacy command (never executed)
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Generate shell completion definitions without connecting to spmd
+    Completions { shell: clap_complete::Shell },
+    /// Install applications with a reviewed environment plan, or explicitly into the host (i)
+    #[command(
+        alias = "i",
+        after_help = "Examples:\n  sudo spm install blender kate       Review application environments\n  sudo spm install blender --repo fedora  Select and save a channel\n  sudo spm install --system nginx      Install a host service\n  sudo spm install --resource-limits 2048,200,256 blender\n  sudo spm install ./pkg.deb           Install a local archive (legacy path)\n  sudo spm install ./pkg.deb --allow-unsigned-local  Review an exact missing-signature exception\n\nDefault system repository installs use application environments. Normal permissions retain user access.\nStable preference means repository priority, not a guarantee of stability. Inspect source/build details.\nLegacy sandbox/smart/local/replacement modes use separate paths. -y cannot override known vulnerable builds."
     )]
     Install {
+        /// Accept a missing local DEB/RPM signature for these exact bytes (typed warning; -y cannot consent)
+        #[arg(long)]
+        allow_unsigned_local: bool,
+        /// Execute unsupported scripts from this local DEB as uncontained host root (typed warning)
+        #[arg(long,requires_all=["system","acknowledge_system_risk"])]
+        allow_host_script: bool,
+        /// Acknowledge that a host script can damage the system and cannot be reliably rolled back
+        #[arg(long, requires = "allow_host_script")]
+        acknowledge_system_risk: bool,
+        /// Select an enabled repository/channel and save it for later upgrades
+        #[arg(long)]
+        repo: Option<String>,
+        /// Use authenticated cached metadata without refreshing repository mirrors
+        #[arg(long)]
+        no_refresh: bool,
         /// Package name or path to a local .deb/.rpm/.sam file
         package: String,
+        /// Additional applications (uses environment planning)
+        additional_packages: Vec<String>,
+        /// Analyze dependencies and recommend an application environment
+        #[arg(long)]
+        auto_environment: bool,
+        /// Per-application limits: MEMORY_MIB,CPU_PERCENT,TASKS (no limits by default)
+        #[arg(long)]
+        resource_limits: Option<String>,
+        /// Install into the host filesystem using the existing native transaction path
+        #[arg(long)]
+        system: bool,
         /// Sandbox the installation (full, standard, or strict)
         #[arg(long)]
         sandbox: Option<Option<String>>,
@@ -34,25 +121,17 @@ pub enum SpmCommand {
         /// Remove conflicting packages automatically
         #[arg(long)]
         replace: bool,
-        /// Assume yes to all prompts (non-interactive)
+        /// Accept ordinary recommendations; known-vulnerable builds remain blocked
         #[arg(long, short = 'y')]
         yes: bool,
         /// Isolate library files (.so) in store, set RPATH instead of symlinking to FHS
         #[arg(long)]
         smart: bool,
-        /// Prefer the newest version over repo priority (bleeding edge)
-        #[arg(long)]
-        prefer_newest: bool,
-        /// Stable from Debian repos (deb format, highest priority)
-        #[arg(long)]
-        stable_debian: bool,
-        /// Newest from RedHat repos (newest + rpm, highest priority)
-        #[arg(long)]
-        newest_redhat: bool,
     },
 
     /// Remove a package (r)
-    #[command(alias = "r",
+    #[command(
+        alias = "r",
         after_help = "Examples:\n  spm remove nginx         Remove nginx\n  spm remove -y nginx      Non-interactive removal"
     )]
     Remove {
@@ -64,16 +143,21 @@ pub enum SpmCommand {
     },
 
     /// Remove a package along with its configuration files (p)
-    #[command(alias = "p",
+    #[command(
+        alias = "p",
         after_help = "Examples:\n  spm purge nginx          Remove nginx including config files"
     )]
     Purge {
         /// Name of the package to purge
         package: String,
+        /// Approve the displayed removal plan without an interactive prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 
     /// Remove orphaned packages (no other package depends on them)
-    #[command(name = "autoremove",
+    #[command(
+        name = "autoremove",
         after_help = "Examples:\n  spm autoremove               Remove orphaned packages (interactive)\n  spm autoremove -y            Remove orphaned packages (non-interactive)"
     )]
     Autoremove {
@@ -83,31 +167,41 @@ pub enum SpmCommand {
     },
 
     /// Fetch the latest repository metadata from all sources (u)
-    #[command(alias = "u",
-        after_help = "Examples:\n  spm update                Fetch latest repo metadata"
+    #[command(
+        alias = "u",
+        after_help = "Examples:\n  sudo spm update                Refresh enabled repositories\n  spm update --watch             Reattach to your update\n  spm update --status            Inspect operation state\n  spm update --cancel            Request cancellation\n  sudo spm update --force        Cancel and restart safely"
     )]
-    Update,
+    Update {
+        /// Reattach to the current or most recent update in this daemon session
+        #[arg(long, conflicts_with_all = ["cancel", "force", "status"])]
+        watch: bool,
+        /// Request cancellation of the current update
+        #[arg(long, conflicts_with_all = ["force", "status"])]
+        cancel: bool,
+        /// Show the update ID, owner, elapsed time, and state
+        #[arg(long, conflicts_with = "force")]
+        status: bool,
+        /// Cancel the previous update, wait for its lock, and start a fresh update
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Upgrade all packages (or a single package) to the latest version (upg)
-    #[command(alias = "upg",
-        after_help = "Examples:\n  spm upgrade                   Upgrade all packages\n  spm upgrade nginx              Upgrade only nginx\n  spm upgrade --prefer-newest    Prefer newest regardless of distro\n  spm upgrade --stable-debian    Stable from Debian repos\n  spm upgrade --newest-redhat    Newest from RedHat repos"
+    #[command(
+        alias = "upg",
+        after_help = "Examples:\n  sudo spm upgrade                       Upgrade within saved application sources\n  sudo spm upgrade blender               Upgrade blender within its saved source\n  sudo spm upgrade blender --repo fedora  Review an explicit channel change\n\nUnavailable saved sources fail visibly; priorities do not silently move installed applications."
     )]
     Upgrade {
+        /// Explicitly switch one application to another repository/channel (reviewed plan)
+        #[arg(long, requires = "package")]
+        repo: Option<String>,
         /// Optional package name to upgrade (omit to upgrade all)
         package: Option<String>,
-        /// Prefer the newest version over repo priority (bleeding edge)
-        #[arg(long)]
-        prefer_newest: bool,
-        /// Stable from Debian repos (deb format, highest priority)
-        #[arg(long)]
-        stable_debian: bool,
-        /// Newest from RedHat repos (newest + rpm, highest priority)
-        #[arg(long)]
-        newest_redhat: bool,
     },
 
     /// Perform a full distribution upgrade (upgrade all + remove obsoletes + remove orphans)
-    #[command(name = "dist-upgrade",
+    #[command(
+        name = "dist-upgrade",
         after_help = "Examples:\n  spm dist-upgrade            Full distribution upgrade (interactive)\n  spm dist-upgrade -y         Full distribution upgrade (non-interactive)"
     )]
     DistUpgrade {
@@ -117,7 +211,8 @@ pub enum SpmCommand {
     },
 
     /// Search configured repositories for packages (s)
-    #[command(alias = "s",
+    #[command(
+        alias = "s",
         after_help = "Examples:\n  spm search nginx         Search repos for nginx\n  spm search lib           Search for 'lib' packages"
     )]
     Search {
@@ -125,8 +220,10 @@ pub enum SpmCommand {
         query: String,
     },
 
-    /// Search remote repositories (Debian, COPR) for a package (gs)
-    #[command(alias = "gs", name = "global-search",
+    /// Discover public package hints; configure a trusted repository before installation (gs)
+    #[command(
+        alias = "gs",
+        name = "global-search",
         after_help = "Examples:\n  spm global-search nginx  Search Debian + COPR for nginx\n  spm global-search -y nginx  Non-interactive, show results only"
     )]
     GlobalSearch {
@@ -138,7 +235,8 @@ pub enum SpmCommand {
     },
 
     /// Find which installed package owns a given file path
-    #[command(name = "search-file",
+    #[command(
+        name = "search-file",
         after_help = "Examples:\n  spm search-file /usr/bin/figlet    Find which package owns figlet\n  spm search-file /etc/nginx/nginx.conf"
     )]
     SearchFile {
@@ -147,7 +245,8 @@ pub enum SpmCommand {
     },
 
     /// Show detailed information about an installed package (show)
-    #[command(alias = "show",
+    #[command(
+        alias = "show",
         after_help = "Examples:\n  spm info nginx           Show details about installed nginx\n  spm info figlet          Show package metadata"
     )]
     Info {
@@ -156,7 +255,8 @@ pub enum SpmCommand {
     },
 
     /// List files owned by an installed package (ls)
-    #[command(alias = "ls",
+    #[command(
+        alias = "ls",
         after_help = "Examples:\n  spm files nginx           List all files owned by nginx"
     )]
     Files {
@@ -204,15 +304,16 @@ pub enum SpmCommand {
     /// List processes that are using deleted files (lsof-style)
     Ps,
 
-    /// Manage sandboxed packages
+    /// Manage application environments and legacy sandboxed packages
     Sandbox {
         #[command(subcommand)]
         action: SandboxAction,
     },
 
-    /// Add, list, or remove package repositories (repository)
-    #[command(alias = "repository",
-        after_help = "Examples:\n  spm repo add debian --source deb --mirror http://deb.debian.org/debian\n  spm repo list\n  spm repo remove myrepo\n  spm repo gen-key myrepo         Generate Ed25519 signing key\n  spm repo sign myrepo            Sign Release file with key"
+    /// Diagnose, enable, configure and manage package repositories (repository)
+    #[command(
+        alias = "repository",
+        after_help = "Examples:\n  spm repo add debian --source deb --mirror http://deb.debian.org/debian\n  spm repo doctor                Diagnose trusted caches and mirrors\n  sudo spm repo doctor --fix     Attempt supported repository repairs\n  sudo spm repo enable fedora    Enable an existing repository\n  spm repo list\n  spm repo remove myrepo\n  spm repo gen-key myrepo         Generate Ed25519 signing key\n  spm repo sign myrepo            Sign Release file with key"
     )]
     Repo {
         #[command(subcommand)]
@@ -220,7 +321,8 @@ pub enum SpmCommand {
     },
 
     /// Rebuild the SONAME index from cached repo metadata
-    #[command(after_help = "Examples:\n  spm index rebuild     Rebuild soname-index.json from cached metadata"
+    #[command(
+        after_help = "Examples:\n  spm index rebuild     Rebuild soname-index.json from cached metadata"
     )]
     Index {
         #[command(subcommand)]
@@ -228,7 +330,8 @@ pub enum SpmCommand {
     },
 
     /// Detect hardware and suggest drivers
-    #[command(after_help = "Examples:\n  spm detect                 Detect GPU and suggest drivers\n  spm detect --install       Detect and install suggested drivers\n  spm detect --kernel        Show installed kernel version"
+    #[command(
+        after_help = "Examples:\n  spm detect                 Detect GPU and suggest drivers\n  spm detect --install       Detect and install suggested drivers\n  spm detect --kernel        Show installed kernel version"
     )]
     Detect {
         /// Install suggested driver packages automatically
@@ -237,7 +340,8 @@ pub enum SpmCommand {
     },
 
     /// Build a .sam package from source (b)
-    #[command(alias = "b",
+    #[command(
+        alias = "b",
         after_help = "Examples:\n  spm build                   Build package from current directory\n  spm build ./myapp          Build package from ./myapp directory\n  spm build --output ./dist  Write .sam to ./dist/\n  spm build --sign KEY_ID    Sign package with GPG key"
     )]
     Build {
@@ -271,15 +375,18 @@ pub enum SpmCommand {
         action: GroupAction,
     },
 
-    /// Synchronize spm database with system package state (dpkg/rpm)
+    /// Discover external applications without consulting system package databases
     #[command(
-        after_help = "Examples:\n  spm sync                  Import foreign packages into spm DB\n  spm sync --files          Also sync file records\n  spm sync --prune          Remove spm entries for uninstalled foreign packages"
+        after_help = "Examples:\n  spm sync                     Discover accessible system and own-user application paths\n  sudo spm sync                Discover system paths only\n  spm sync --path ~/Applications\n  spm sync --list              List saved observations without scanning\n  spm sync --prune             Remove missing observation records only\n\nDiscovery never executes applications, claims file ownership, satisfies dependencies or installs packages."
     )]
     Sync {
-        /// Also scan and sync file records
-        #[arg(long)]
-        files: bool,
-        /// Remove spm DB entries for packages no longer installed on system
+        /// Additional absolute directories to inspect (no directory-symlink traversal)
+        #[arg(long = "path")]
+        paths: Vec<std::path::PathBuf>,
+        /// List saved observations without scanning
+        #[arg(long, conflicts_with_all = ["paths", "prune"])]
+        list: bool,
+        /// Remove missing observation records only, after a complete scan
         #[arg(long)]
         prune: bool,
     },
@@ -297,19 +404,19 @@ pub enum SpmCommand {
         files: bool,
     },
 
-    /// Bootstrap a fresh system: initialize directories, database, and backends
+    /// Initialize SPM directories, database and optional daemon service
     #[command(
-        after_help = "SPM manages its own backend binaries (dnf, apt, rpm, dpkg) in isolation.\nBackends are stored at /var/lib/spm/store/backend/ and are never resolved\nfrom the system PATH. If backends are missing, every command will warn you.\n\nExamples:\n  spm init                     Initialize directories, DB, and backends\n  spm init --fix-backend       Reinstall bundled backends to store\n  spm init --root /mnt         Initialize for a chroot target\n  spm init --from-system       Initialize + import all system packages\n  spm init --install-daemon    Install spmd systemd service and start it"
+        after_help = "SPM reads and verifies repository metadata and archives natively.\n\nExamples:\n  sudo spm init                   Initialize directories and database\n  sudo spm init --root /mnt        Initialize an alternate root\n  sudo spm init --from-system      Discover external system applications\n  sudo spm init --install-daemon   Install and start the daemon service\n\n--fix-backend is retained only to report that the former repair path is unsupported."
     )]
     Init {
         /// Target root directory (for bootstrapping a chroot)
         #[arg(long)]
         root: Option<String>,
-        /// Import all currently installed system packages into spm DB
+        /// Discover external system applications (no package database import)
         #[arg(long)]
         from_system: bool,
-        /// Reinstall backend binaries from /usr/libexec/spm/backend/ into the store
-        #[arg(long)]
+        /// Retired compatibility option: reports an unsupported operation
+        #[arg(long, hide = true)]
         fix_backend: bool,
         /// Install spmd systemd service for daemon-based installs
         #[arg(long)]
@@ -333,13 +440,13 @@ pub enum SpmCommand {
 
     /// Update spm and spmd to the latest version
     #[command(
-        after_help = "Downloads the latest release binary from GitHub and replaces /usr/bin/spm and /usr/bin/spmd.\nRequires spmd running (root).\n\nExamples:\n  spm self-update                     Update to latest version\n  spm self-update --check             Check for updates without installing\n  spm self-update --version 0.3.5     Update to a specific version"
+        after_help = "Downloads the latest release binary from GitHub and replaces /usr/bin/spm and /usr/bin/spmd.\nRequires spmd running (root).\n\nExamples:\n  spm self-update                     Update to latest version\n  spm self-update --check             Check for updates without installing\n  spm self-update --version 0.4.1     Update to a specific version"
     )]
     SelfUpdate {
         /// Only check for updates, don't install
         #[arg(long)]
         check: bool,
-        /// Update to a specific version (e.g. \"0.3.5\")
+        /// Update to a specific version (e.g. \"0.3.7\")
         #[arg(long)]
         version: Option<String>,
     },
@@ -364,8 +471,18 @@ pub enum AnalyzeMode {
     Conflicts,
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ApplicationScope {
+    User,
+    System,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SandboxAction {
+    /// Restore a retained generation (see details for its identity)
+    Rollback { package: String, generation: String },
+    /// Finish a recorded incomplete environment activation
+    Repair { package: String },
     /// List all sandboxed packages
     List,
     /// Run a command inside a sandboxed package's environment (exec)
@@ -373,13 +490,39 @@ pub enum SandboxAction {
     Run {
         /// Name of the sandboxed package
         package: String,
+        /// Select an exact application scope
+        #[arg(long, value_enum)]
+        scope: Option<ApplicationScope>,
         /// Command and arguments to execute
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum RepoAction {
+    /// Import an OpenPGP key after checking its full publisher fingerprint
+    TrustKey {
+        name: String,
+        path: String,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// Diagnose repository configuration, trusted metadata, and mirrors
+    Doctor {
+        /// Recover interrupted legacy configuration; preserve explicit disables
+        #[arg(long)]
+        fix: bool,
+        /// Inspect configuration and cache without network requests
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Set channel priority (smaller number wins for new selections)
+    Priority { name: String, value: u32 },
+    /// Enable a configured repository
+    Enable { name: String },
+    /// Disable a repository without deleting its configuration
+    Disable { name: String },
     /// Add a new repository
     Add {
         /// Repository name (used as identifier)
@@ -398,7 +541,8 @@ pub enum RepoAction {
         priority: u32,
     },
     /// Create a new repository (initialise directory structure)
-    #[command(after_help = "Examples:\n  spm repo create myrepo --source native --path /srv/spm/repos\n  spm repo create myrepo --source deb --path /srv/spm/repos --codename stable --component main\n  spm repo create myrepo --source rpm --path /srv/spm/repos\n  spm repo create myrepo --source native                  (default path: /var/lib/spm/repos/native/<name>)"
+    #[command(
+        after_help = "Examples:\n  spm repo create myrepo --source native --path /srv/spm/repos\n  spm repo create myrepo --source deb --path /srv/spm/repos --codename stable --component main\n  spm repo create myrepo --source rpm --path /srv/spm/repos\n  spm repo create myrepo --source native                  (default path: /var/lib/spm/repos/native/<name>)"
     )]
     Create {
         /// Repository name
@@ -422,7 +566,8 @@ pub enum RepoAction {
     /// List configured repositories
     List,
     /// Publish a .sam package to a repository
-    #[command(after_help = "Examples:\n  spm repo publish myrepo ./myapp-1.0.0.sam\n  spm repo publish myrepo ./myapp-1.0.0.sam\n  (auto-signs Release if signing key is configured)"
+    #[command(
+        after_help = "Examples:\n  spm repo publish myrepo ./myapp-1.0.0.sam\n  spm repo publish myrepo ./myapp-1.0.0.sam\n  (auto-signs Release if signing key is configured)"
     )]
     Publish {
         /// Name of the repository to publish to
@@ -483,67 +628,236 @@ impl SpmArgs {
     }
 
     pub fn execute(&self) -> SpmResult<()> {
+        crate::output::set_color_mode(self.color);
         match &self.command {
+            SpmCommand::NativeActions {
+                retry,
+                acknowledge,
+                note,
+            } => crate::package::compatibility::action_recovery(
+                retry.as_deref(),
+                acknowledge.as_deref(),
+                note.as_deref(),
+            ),
+            SpmCommand::Scripts { command } => super::scripts::execute(command),
+            SpmCommand::GuardAttach {
+                pid,
+                cgroup,
+                plan,
+                before_mutation,
+                yes,
+                unit,
+            } => crate::cli::guardian::attach(
+                *pid,
+                cgroup,
+                plan,
+                *before_mutation,
+                *yes,
+                unit.as_deref(),
+            ),
+            SpmCommand::GuardStatus { id } => crate::cli::guardian::status(id.as_deref()),
+            SpmCommand::GuardRepair {
+                id,
+                normal_journal,
+                guardian_journal,
+                note,
+                acknowledge_reconciled,
+            } => crate::cli::guardian::repair(
+                id.as_deref(),
+                *normal_journal,
+                *guardian_journal,
+                note,
+                *acknowledge_reconciled,
+            ),
+            SpmCommand::Guard { plan, yes, command } => crate::cli::guardian::run(
+                std::path::Path::new(plan),
+                std::path::Path::new(&command[0]),
+                &command[1..],
+                *yes,
+            ),
+            SpmCommand::Completions { shell } => {
+                use clap::CommandFactory;
+                clap_complete::generate(
+                    *shell,
+                    &mut Self::command(),
+                    "spm",
+                    &mut std::io::stdout(),
+                );
+                Ok(())
+            }
             SpmCommand::Install {
+                no_refresh,
+                allow_unsigned_local,
+                allow_host_script,
+                acknowledge_system_risk: _,
                 package,
+                additional_packages,
+                auto_environment,
+                resource_limits,
+                system,
                 sandbox,
                 convert_only,
                 replace,
                 yes,
                 smart,
-                prefer_newest,
-                stable_debian,
-                newest_redhat,
+                repo,
             } => {
+                if *allow_host_script
+                    && (!Self::is_local_path(package)
+                        || *auto_environment
+                        || !additional_packages.is_empty()
+                        || sandbox.is_some()
+                        || *smart
+                        || *replace
+                        || convert_only.is_some()
+                        || repo.is_some()
+                        || resource_limits.is_some())
+                {
+                    return Err(SpmError::other("--allow-host-script requires one local DEB, --system and --acknowledge-system-risk; replacement and other install modes are not supported"));
+                }
+                if *allow_unsigned_local
+                    && (!Self::is_local_path(package)
+                        || *auto_environment
+                        || !additional_packages.is_empty()
+                        || sandbox.is_some()
+                        || *smart
+                        || *replace
+                        || convert_only.is_some()
+                        || repo.is_some()
+                        || resource_limits.is_some())
+                {
+                    return Err(SpmError::other("--allow-unsigned-local requires one local .deb/.rpm archive and cannot be combined with repository/environment/sandbox/conversion/replacement modes"));
+                }
+                let local_path = if Self::is_local_path(package) {
+                    Some(super::local_archive::resolve(package)?)
+                } else {
+                    None
+                };
+                if repo.is_some()
+                    && (*system
+                        || sandbox.is_some()
+                        || *smart
+                        || *replace
+                        || convert_only.is_some()
+                        || Self::is_local_path(package))
+                {
+                    return Err(SpmError::other("--repo requires an application environment; host/local/legacy migration must be explicit"));
+                }
+                if *system && (sandbox.is_some() || *smart || convert_only.is_some()) {
+                    return Err(SpmError::other(
+                        "--system cannot be combined with another install mode",
+                    ));
+                }
+                let default_environment = unsafe { libc::geteuid() } == 0
+                    && !*system
+                    && sandbox.is_none()
+                    && convert_only.is_none()
+                    && !Self::is_local_path(package)
+                    && !*smart
+                    && !*replace;
+                if *auto_environment
+                    || resource_limits.is_some()
+                    || !additional_packages.is_empty()
+                    || default_environment
+                    || repo.is_some()
+                {
+                    if *system || sandbox.is_some() || convert_only.is_some() || *smart || *replace
+                    {
+                        return Err(SpmError::other(
+                            "Environment planning cannot be combined with legacy install modes",
+                        ));
+                    }
+                    let mut names = vec![package.clone()];
+                    names.extend(additional_packages.clone());
+                    return install_environment_batch(
+                        &names,
+                        *yes,
+                        resource_limits.as_deref(),
+                        repo.as_deref(),
+                        *no_refresh,
+                    );
+                }
                 if let Some(path) = convert_only {
                     let resp = client::send_command("convert", serde_json::json!({"path": path}))?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                 } else if sandbox.is_some() {
-                    let level = sandbox.as_ref().and_then(|s| s.as_deref()).unwrap_or("standard");
-                    let resp = client::send_command("install-sandbox", serde_json::json!({
-                        "package": package,
-                        "level": level,
-                        "replace": replace,
-                        "yes": yes,
-                        "smart": smart,
-                        "prefer_newest": prefer_newest,
-                        "stable_debian": stable_debian,
-                        "newest_redhat": newest_redhat,
-                    }))?;
+                    let level = sandbox
+                        .as_ref()
+                        .and_then(|s| s.as_deref())
+                        .unwrap_or("standard");
+                    let resp = client::send_command(
+                        "install-sandbox",
+                        serde_json::json!({
+                            "package": local_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| package.clone()),
+                            "level": level,
+                            "replace": replace,
+                            "yes": yes,
+                            "smart": smart,
+                            "repo": repo,
+                            "no_refresh": no_refresh,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                 } else if Self::is_local_path(package) {
-                    let resp = client::send_command("install-local", serde_json::json!({
-                        "path": package,
-                        "replace": replace,
-                        "yes": yes,
-                    }))?;
+                    let path = local_path
+                        .as_ref()
+                        .ok_or_else(|| SpmError::other("Missing local archive path"))?;
+                    let unsigned_sha256 = if *allow_unsigned_local {
+                        Some(super::local_archive::consent(path)?)
+                    } else {
+                        None
+                    };
+                    let host_script_consent = if *allow_host_script {
+                        Some(super::local_archive::host_consent(path)?)
+                    } else {
+                        None
+                    };
+                    let resp = client::send_command(
+                        "install-local",
+                        serde_json::json!({
+                            "path": path,
+                            "unsigned_sha256": unsigned_sha256,
+                            "host_script_consent": host_script_consent,
+                            "system": system,
+                            "replace": replace,
+                            "yes": yes,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                 } else if *yes {
                     // Non-interactive: install directly
-                    let resp = client::send_command("install", serde_json::json!({
-                        "package": package,
-                        "replace": replace,
-                        "yes": true,
-                        "smart": smart,
-                        "prefer_newest": prefer_newest,
-                        "stable_debian": stable_debian,
-                        "newest_redhat": newest_redhat,
-                    }))?;
+                    let resp = client::send_command(
+                        "install",
+                        serde_json::json!({
+                            "package": package,
+                            "replace": replace,
+                            "yes": true,
+                            "smart": smart,
+                            "repo": repo,
+                            "no_refresh": no_refresh,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                 } else {
                     // Interactive: show plan first, then ask for approval
-                    let plan_resp = client::send_command("plan", serde_json::json!({
-                        "package": package,
-                        "replace": replace,
-                        "smart": smart,
-                        "prefer_newest": prefer_newest,
-                        "stable_debian": stable_debian,
-                        "newest_redhat": newest_redhat,
-                    }))?;
+                    let plan_resp = client::send_command(
+                        "plan",
+                        serde_json::json!({
+                            "package": package,
+                            "replace": replace,
+                            "smart": smart,
+                            "repo": repo,
+                            "no_refresh": no_refresh,
+                        }),
+                    )?;
 
                     if let Some(data) = plan_resp.get("data") {
                         if let Some(pkg) = data.get("package").and_then(|v| v.as_str()) {
-                            eprintln!("\n  {} Plan for {}", crate::output::bold("📋"), crate::output::bold(pkg));
+                            eprintln!(
+                                "\n  {} Plan for {}",
+                                crate::output::bold("📋"),
+                                crate::output::bold(pkg)
+                            );
                         }
                         if let Some(deps) = data.get("dependencies").and_then(|v| v.as_array()) {
                             eprintln!("    {} Packages:", crate::output::bold("📦"));
@@ -553,65 +867,145 @@ impl SpmArgs {
                                 eprintln!("      {} {} ({})", crate::output::green("+"), name, fmt);
                             }
                         }
-                        if let Some(libs) = data.get("library_dependencies").and_then(|v| v.as_array()) {
+                        if let Some(libs) =
+                            data.get("library_dependencies").and_then(|v| v.as_array())
+                        {
                             if !libs.is_empty() {
-                                eprintln!("    {} ELF Library Dependencies:", crate::output::bold("📚"));
+                                eprintln!(
+                                    "    {} ELF Library Dependencies:",
+                                    crate::output::bold("📚")
+                                );
                                 for lib in libs {
-                                    let name = lib.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                                    let fmt = lib.get("format").and_then(|v| v.as_str()).unwrap_or("?");
-                                    let size = lib.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    let name =
+                                        lib.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let fmt =
+                                        lib.get("format").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let size =
+                                        lib.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                                     let size_str = crate::output::fmt_size(size as f64);
-                                    let provider = lib.get("provider").and_then(|v| v.as_str()).unwrap_or("?");
-                                    eprintln!("      {} {} ({}) [{}] ({})",
-                                        crate::output::green("+"), name, fmt, size_str, provider);
+                                    let provider =
+                                        lib.get("provider").and_then(|v| v.as_str()).unwrap_or("?");
+                                    eprintln!(
+                                        "      {} {} ({}) [{}] ({})",
+                                        crate::output::green("+"),
+                                        name,
+                                        fmt,
+                                        size_str,
+                                        provider
+                                    );
                                 }
-                                eprintln!("    {} Total library packages: {}", crate::output::cyan("≈"), libs.len());
+                                eprintln!(
+                                    "    {} Total library packages: {}",
+                                    crate::output::cyan("≈"),
+                                    libs.len()
+                                );
                             }
                         }
                         if let Some(remove) = data.get("remove").and_then(|v| v.as_array()) {
                             if !remove.is_empty() {
-                                eprintln!("    {} Will be removed: {}", crate::output::bold("🗑️"), remove.iter().map(|v| v.as_str().unwrap_or("?")).collect::<Vec<_>>().join(", "));
+                                eprintln!(
+                                    "    {} Will be removed: {}",
+                                    crate::output::bold("🗑️"),
+                                    remove
+                                        .iter()
+                                        .map(|v| v.as_str().unwrap_or("?"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
                             }
                         }
                     }
 
                     // Ask for approval
                     use std::io::Write;
-                    eprint!("  {} {}", crate::output::cyan("?"), "Approve this plan? [Y/n]: ");
+                    eprint!("  {} Approve this plan? [Y/n]: ", crate::output::cyan("?"));
                     let _ = std::io::stdout().flush();
                     let mut input = String::new();
                     let _ = std::io::stdin().read_line(&mut input);
-                    let approved = input.trim().is_empty() || input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes");
+                    let approved = input.trim().is_empty()
+                        || input.trim().eq_ignore_ascii_case("y")
+                        || input.trim().eq_ignore_ascii_case("yes");
 
                     if !approved {
-                        return Err(SpmError::other(format!("Installation of '{package}' cancelled.")));
+                        return Err(SpmError::other(format!(
+                            "Installation of '{package}' cancelled."
+                        )));
                     }
 
-                    let resp = client::send_command("install", serde_json::json!({
-                        "package": package,
-                        "replace": replace,
-                        "yes": true,
-                        "smart": smart,
-                        "prefer_newest": prefer_newest,
-                        "stable_debian": stable_debian,
-                        "newest_redhat": newest_redhat,
-                    }))?;
+                    let resp = client::send_command(
+                        "install",
+                        serde_json::json!({
+                            "package": package,
+                            "replace": replace,
+                            "yes": true,
+                            "smart": smart,
+                            "repo": repo,
+                            "no_refresh": no_refresh,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                 }
                 Ok(())
             }
 
             SpmCommand::Repo { action } => match action {
-                RepoAction::Add { name, source, url, mirror, priority: _ } => {
-                    let resp = client::send_command("repo", serde_json::json!({
-                        "package": serde_json::json!({
-                            "action": "add",
-                            "name": name,
-                            "source": source,
-                            "url": url,
-                            "mirrors": mirror,
-                        }).to_string(),
-                    }))?;
+                RepoAction::Priority { name, value } => {
+                    let response = client::send_command(
+                        "repo-priority",
+                        serde_json::json!({"name": name, "priority": value}),
+                    )?;
+                    println!("{}", response["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                RepoAction::TrustKey {
+                    name,
+                    path,
+                    fingerprint,
+                } => {
+                    let path = std::fs::canonicalize(path)?;
+                    let resp = client::send_command(
+                        "repo-trust-key",
+                        serde_json::json!({"name": name, "path": path, "fingerprint": fingerprint}),
+                    )?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                RepoAction::Doctor { fix, offline } => {
+                    let resp = client::send_command(
+                        "repo-doctor",
+                        serde_json::json!({"fix": fix, "offline": offline}),
+                    )?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                RepoAction::Enable { name } | RepoAction::Disable { name } => {
+                    let enabled = matches!(action, RepoAction::Enable { .. });
+                    let resp = client::send_command(
+                        "repo-toggle",
+                        serde_json::json!({"name": name, "enabled": enabled}),
+                    )?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                RepoAction::Add {
+                    name,
+                    source,
+                    url,
+                    mirror,
+                    priority: _,
+                } => {
+                    let resp = client::send_command(
+                        "repo",
+                        serde_json::json!({
+                            "package": serde_json::json!({
+                                "action": "add",
+                                "name": name,
+                                "source": source,
+                                "url": url,
+                                "mirrors": mirror,
+                            }).to_string(),
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
@@ -621,46 +1015,68 @@ impl SpmArgs {
                     Ok(())
                 }
                 RepoAction::Remove { name } => {
-                    let resp = client::send_command("repo", serde_json::json!({
-                        "package": serde_json::json!({
-                            "action": "remove",
-                            "name": name,
-                        }).to_string(),
-                    }))?;
+                    let resp = client::send_command(
+                        "repo",
+                        serde_json::json!({
+                            "package": serde_json::json!({
+                                "action": "remove",
+                                "name": name,
+                            }).to_string(),
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
-                RepoAction::Create { name, source, path, codename, component, mirror } => {
-                    let resp = client::send_command("repo-create", serde_json::json!({
-                        "name": name,
-                        "source": source,
-                        "path": path,
-                        "codename": codename,
-                        "component": component,
-                        "mirror": mirror,
-                    }))?;
+                RepoAction::Create {
+                    name,
+                    source,
+                    path,
+                    codename,
+                    component,
+                    mirror,
+                } => {
+                    let resp = client::send_command(
+                        "repo-create",
+                        serde_json::json!({
+                            "name": name,
+                            "source": source,
+                            "path": path,
+                            "codename": codename,
+                            "component": component,
+                            "mirror": mirror,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
                 RepoAction::Publish { name, package } => {
-                    let resp = client::send_command("repo-publish", serde_json::json!({
-                        "name": name,
-                        "package": package,
-                    }))?;
+                    let resp = client::send_command(
+                        "repo-publish",
+                        serde_json::json!({
+                            "name": name,
+                            "package": package,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
                 RepoAction::GenKey { name } => {
-                    let resp = client::send_command("repo-gen-key", serde_json::json!({
-                        "package": name,
-                    }))?;
+                    let resp = client::send_command(
+                        "repo-gen-key",
+                        serde_json::json!({
+                            "package": name,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
                 RepoAction::Sign { name } => {
-                    let resp = client::send_command("repo-sign", serde_json::json!({
-                        "package": name,
-                    }))?;
+                    let resp = client::send_command(
+                        "repo-sign",
+                        serde_json::json!({
+                            "package": name,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
@@ -672,10 +1088,13 @@ impl SpmArgs {
                     Some(AnalyzeMode::Conflicts) => "conflicts",
                     None => "full",
                 };
-                let resp = client::send_command("analyze", serde_json::json!({
-                    "mode": mode_str,
-                    "trace": trace,
-                }))?;
+                let resp = client::send_command(
+                    "analyze",
+                    serde_json::json!({
+                        "mode": mode_str,
+                        "trace": trace,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
@@ -687,41 +1106,74 @@ impl SpmArgs {
             }
 
             SpmCommand::Sandbox { action } => match action {
+                SandboxAction::Rollback {
+                    package,
+                    generation,
+                } => {
+                    let response = client::send_command(
+                        "environment-rollback",
+                        serde_json::json!({"package": package, "generation": generation}),
+                    )?;
+                    println!("{}", response["message"].as_str().unwrap_or(""));
+                    if response["data"]["success"].as_bool() == Some(false) {
+                        return Err(SpmError::other("Environment rollback did not complete"));
+                    }
+                    Ok(())
+                }
+                SandboxAction::Repair { package } => {
+                    let response = client::send_command(
+                        "environment-repair",
+                        serde_json::json!({"package": package}),
+                    )?;
+                    println!("{}", response["message"].as_str().unwrap_or(""));
+                    if response["data"]["success"].as_bool() == Some(false) {
+                        return Err(SpmError::other("Environment repair did not complete"));
+                    }
+                    Ok(())
+                }
                 SandboxAction::List => {
                     let resp = client::send_command("sandbox-list", serde_json::json!({}))?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
-                SandboxAction::Run { package, command } => {
-                    let resp = client::send_command("sandbox-run", serde_json::json!({
-                        "package": package,
-                        "commands": command,
-                    }))?;
-                    println!("{}", resp["message"].as_str().unwrap_or(""));
-                    Ok(())
+                SandboxAction::Run { package, command, scope } => {
+                    let scope = scope.map(|value| match value {
+                        ApplicationScope::User => crate::package::environment::scope::InstallScope::User { uid: unsafe { libc::getuid() } },
+                        ApplicationScope::System => crate::package::environment::scope::InstallScope::System,
+                    });
+                    crate::sandbox::run_in_sandbox_scoped(package, command, scope)
                 }
             },
 
             SpmCommand::Detect { install } => {
-                let resp = client::send_command("detect", serde_json::json!({
-                    "install": install,
-                }))?;
+                let resp = client::send_command(
+                    "detect",
+                    serde_json::json!({
+                        "install": install,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
             SpmCommand::Build { path, output, sign } => {
-                let resp = client::send_command("build", serde_json::json!({
-                    "path": path,
-                    "output": output,
-                    "sign": sign,
-                }))?;
+                let resp = client::send_command(
+                    "build",
+                    serde_json::json!({
+                        "path": path,
+                        "output": output,
+                        "sign": sign,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
             SpmCommand::Cleanup { force } => {
-                let resp = client::send_command("cleanup", serde_json::json!({
-                    "force": force,
-                }))?;
+                let resp = client::send_command(
+                    "cleanup",
+                    serde_json::json!({
+                        "force": force,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
@@ -733,40 +1185,49 @@ impl SpmArgs {
                     Ok(())
                 }
                 ConfigAction::Set { key, value } => {
-                    let resp = client::send_command("config-set", serde_json::json!({
-                        "key": key,
-                        "value": value,
-                    }))?;
+                    let resp = client::send_command(
+                        "config-set",
+                        serde_json::json!({
+                            "key": key,
+                            "value": value,
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
             },
 
-            SpmCommand::Remove { package, yes } => {
-                let resp = client::send_command("remove", serde_json::json!({
-                    "package": package,
-                    "yes": yes,
-                }))?;
-                println!("{}", resp["message"].as_str().unwrap_or(""));
-                Ok(())
-            }
-            SpmCommand::Purge { package } => {
-                let resp = client::send_command("purge", serde_json::json!({
-                    "package": package,
-                    "yes": true,
-                }))?;
-                println!("{}", resp["message"].as_str().unwrap_or(""));
-                Ok(())
-            }
+            SpmCommand::Remove { package, yes } => removal_with_review(package, false, *yes),
+            SpmCommand::Purge { package, yes } => removal_with_review(package, true, *yes),
             SpmCommand::Autoremove { yes } => {
-                let resp = client::send_command("autoremove", serde_json::json!({
-                    "yes": yes,
-                }))?;
+                let resp = client::send_command(
+                    "autoremove",
+                    serde_json::json!({
+                        "yes": yes,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
-            SpmCommand::Update => {
-                let resp = client::send_command("update", serde_json::json!({}))?;
+            SpmCommand::Update {
+                watch,
+                cancel,
+                force,
+                status,
+            } => {
+                let action = if *watch {
+                    "update-watch"
+                } else if *cancel {
+                    "update-cancel"
+                } else if *status {
+                    "update-status"
+                } else {
+                    "update"
+                };
+                let resp = client::send_command(
+                    action,
+                    serde_json::json!({"force": force, "owner_uid": std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok())}),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
@@ -776,21 +1237,37 @@ impl SpmArgs {
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
-            }
-            SpmCommand::Upgrade { package, prefer_newest, stable_debian, newest_redhat } => {
-                let resp = client::send_command("upgrade", serde_json::json!({
-                    "package": package,
-                    "prefer_newest": prefer_newest,
-                    "stable_debian": stable_debian,
-                    "newest_redhat": newest_redhat,
-                }))?;
+            },
+            SpmCommand::Upgrade { package, repo } => {
+                if let Some(repository) = repo {
+                    let name = package
+                        .as_ref()
+                        .ok_or_else(|| SpmError::other("--repo requires one application name"))?;
+                    return install_environment_batch(
+                        std::slice::from_ref(name),
+                        false,
+                        None,
+                        Some(repository),
+                        false,
+                    );
+                }
+                let resp = client::send_command(
+                    "upgrade",
+                    serde_json::json!({
+                        "package": package,
+                        "repo": repo,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
             SpmCommand::DistUpgrade { yes } => {
-                let resp = client::send_command("dist-upgrade", serde_json::json!({
-                    "yes": yes,
-                }))?;
+                let resp = client::send_command(
+                    "dist-upgrade",
+                    serde_json::json!({
+                        "yes": yes,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
@@ -799,9 +1276,7 @@ impl SpmArgs {
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
-            SpmCommand::GlobalSearch { query, yes } => {
-                global_search(query, *yes)
-            }
+            SpmCommand::GlobalSearch { query, yes } => global_search(query, *yes),
             SpmCommand::SearchFile { path } => {
                 let resp = client::send_request_action("search-file", Some(path.clone()))?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
@@ -828,74 +1303,98 @@ impl SpmArgs {
                 Ok(())
             }
             SpmCommand::History { undo } => {
-                let resp = client::send_command("history", serde_json::json!({
-                    "id": undo.map(|id| id.to_string()),
-                }))?;
+                let resp = client::send_command(
+                    "history",
+                    serde_json::json!({
+                        "id": undo.map(|id| id.to_string()),
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
             SpmCommand::Snapshot { action } => match action {
                 SnapshotAction::Create => {
-                    let resp = client::send_command("snapshot", serde_json::json!({
-                        "package": serde_json::json!({"action": "create"}).to_string(),
-                    }))?;
+                    let resp = client::send_command(
+                        "snapshot",
+                        serde_json::json!({
+                            "package": serde_json::json!({"action": "create"}).to_string(),
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
                 SnapshotAction::Rollback { id } => {
-                    let resp = client::send_command("snapshot", serde_json::json!({
-                        "package": serde_json::json!({"action": "rollback", "id": id}).to_string(),
-                    }))?;
-                    println!("{}", resp["message"].as_str().unwrap_or(""));
-                    Ok(())
-                }
-            }
-            SpmCommand::Group { action } => match action {
-                GroupAction::Create => {
-                    let resp = client::send_command("group", serde_json::json!({"action": "create"}))?;
-                    println!("{}", resp["message"].as_str().unwrap_or(""));
-                    Ok(())
-                }
-                GroupAction::Add { user } => {
-                    let resp = client::send_command("group", serde_json::json!({"action": "add", "user": user}))?;
-                    println!("{}", resp["message"].as_str().unwrap_or(""));
-                    Ok(())
-                }
-                GroupAction::Remove { user } => {
-                    let resp = client::send_command("group", serde_json::json!({"action": "remove", "user": user}))?;
-                    println!("{}", resp["message"].as_str().unwrap_or(""));
-                    Ok(())
-                }
-                GroupAction::List => {
-                    let resp = client::send_command("group", serde_json::json!({"action": "list"}))?;
+                    let resp = client::send_command(
+                        "snapshot",
+                        serde_json::json!({
+                            "package": serde_json::json!({"action": "rollback", "id": id}).to_string(),
+                        }),
+                    )?;
                     println!("{}", resp["message"].as_str().unwrap_or(""));
                     Ok(())
                 }
             },
-            SpmCommand::Sync { files, prune } => {
-                let resp = client::send_command("sync", serde_json::json!({
-                    "files": files,
-                    "prune": prune,
-                }))?;
-                println!("{}", resp["message"].as_str().unwrap_or(""));
+            SpmCommand::Group { action } => match action {
+                GroupAction::Create => {
+                    let resp =
+                        client::send_command("group", serde_json::json!({"action": "create"}))?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                GroupAction::Add { user } => {
+                    let resp = client::send_command(
+                        "group",
+                        serde_json::json!({"action": "add", "user": user}),
+                    )?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                GroupAction::Remove { user } => {
+                    let resp = client::send_command(
+                        "group",
+                        serde_json::json!({"action": "remove", "user": user}),
+                    )?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                GroupAction::List => {
+                    let resp =
+                        client::send_command("group", serde_json::json!({"action": "list"}))?;
+                    println!("{}", resp["message"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+            },
+            SpmCommand::Sync { paths, list, prune } => {
+                println!(
+                    "{}",
+                    crate::sync::discover_applications(paths, *list, *prune)?
+                );
                 Ok(())
             }
             SpmCommand::Fsck { fix, files } => {
-                let resp = client::send_command("fsck", serde_json::json!({
-                    "fix": fix,
-                    "files": files,
-                }))?;
+                let resp = client::send_command(
+                    "fsck",
+                    serde_json::json!({
+                        "fix": fix,
+                        "files": files,
+                    }),
+                )?;
                 println!("{}", resp["message"].as_str().unwrap_or(""));
                 Ok(())
             }
-            SpmCommand::Init { root, from_system, fix_backend, install_daemon } => {
-                let resp = client::send_command("init", serde_json::json!({
-                    "root": root,
-                    "from_system": from_system,
-                    "fix_backend": fix_backend,
-                    "install_daemon": install_daemon,
-                }))?;
-                println!("{}", resp["message"].as_str().unwrap_or(""));
+            SpmCommand::Init {
+                root,
+                from_system,
+                fix_backend,
+                install_daemon,
+            } => {
+                if unsafe { libc::geteuid() } != 0 {
+                    return Err(SpmError::permission_denied("Initialization requires root"));
+                }
+                crate::bootstrap::init_system(root.as_deref(), *from_system, *fix_backend)?;
+                if *install_daemon {
+                    crate::bootstrap::install_daemon_service()?;
+                }
                 Ok(())
             }
             SpmCommand::Verify { package, all, file } => {
@@ -903,10 +1402,13 @@ impl SpmArgs {
                     let p = std::path::Path::new(path);
                     let unresolved = crate::package::verify::verify_elf_file(p)?;
                     if unresolved.is_empty() {
-                        crate::output::step_success(format!("'{}': all ELF dependencies satisfied", path));
+                        crate::output::step_success(format!(
+                            "'{}': all ELF dependencies satisfied",
+                            path
+                        ));
                     } else {
                         for msg in &unresolved {
-                            crate::output::step_warn(format!("{}", msg));
+                            crate::output::step_warn(msg.to_string());
                         }
                     }
                 } else if *all {
@@ -915,20 +1417,23 @@ impl SpmArgs {
                         crate::output::step_success("All packages have satisfied ELF dependencies");
                     } else {
                         for (pkg, unresolved) in &results {
-                            crate::output::section(format!("{}", pkg));
+                            crate::output::section(pkg.to_string());
                             for msg in unresolved {
-                                crate::output::step_warn(format!("{}", msg));
+                                crate::output::step_warn(msg.to_string());
                             }
                         }
                     }
                 } else if let Some(pkg) = package {
                     let unresolved = crate::package::verify::verify_elf_deps(pkg)?;
                     if unresolved.is_empty() {
-                        crate::output::step_success(format!("'{}': all ELF dependencies satisfied", pkg));
+                        crate::output::step_success(format!(
+                            "'{}': all ELF dependencies satisfied",
+                            pkg
+                        ));
                     } else {
                         crate::output::section(format!("Unresolved libraries for '{}'", pkg));
                         for msg in &unresolved {
-                            crate::output::step_warn(format!("{}", msg));
+                            crate::output::step_warn(msg.to_string());
                         }
                     }
                 } else {
@@ -940,10 +1445,13 @@ impl SpmArgs {
             }
 
             SpmCommand::SelfUpdate { check, version } => {
-                let resp = client::send_command("self-update", serde_json::json!({
-                    "check": check,
-                    "version": version,
-                }))?;
+                let resp = client::send_command(
+                    "self-update",
+                    serde_json::json!({
+                        "check": check,
+                        "version": version,
+                    }),
+                )?;
                 let msg = resp["message"].as_str().unwrap_or("");
                 println!("{}", msg);
                 if let Some(data) = resp.get("data") {
@@ -1029,17 +1537,31 @@ fn global_search(query: &str, yes: bool) -> SpmResult<()> {
     // ── COPR projects (rpm) ──
     let spinner_copr = crate::output::Spinner::new("Searching COPR...");
     {
-        let url = format!("https://copr.fedorainfracloud.org/api_3/project/search?query={encoded}&limit=20");
+        let url = format!(
+            "https://copr.fedorainfracloud.org/api_3/project/search?query={encoded}&limit=20"
+        );
         if let Some(val) = fetch_json(&url, 10) {
             if let Some(items) = val.get("items").and_then(|e| e.as_array()) {
                 for item in items {
-                    let full_name = item.get("full_name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let description = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let full_name = item
+                        .get("full_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let description = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     results.push(SearchResult {
-                        name: full_name.rsplit('/').next().unwrap_or(full_name).to_string(),
+                        name: full_name
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(full_name)
+                            .to_string(),
                         label: "[copr]".into(),
                         description: truncate(description, 70),
-                        kind: SearchKind::Copr { full_name: full_name.to_string() },
+                        kind: SearchKind::Copr {
+                            full_name: full_name.to_string(),
+                        },
                     });
                 }
             }
@@ -1065,13 +1587,30 @@ fn global_search(query: &str, yes: bool) -> SpmResult<()> {
     println!();
     let width = (results.len().checked_ilog10().unwrap_or(0) + 1) as usize;
     for (i, r) in results.iter().enumerate() {
-        let desc = if r.description.is_empty() { String::new() } else { format!("  {}", crate::output::dim(&r.description)) };
-        println!("  {i:>width$}. {} {}  {}", crate::output::bold(&r.name), crate::output::dim(&r.label), desc);
+        let desc = if r.description.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", crate::output::dim(&r.description))
+        };
+        println!(
+            "  {i:>width$}. {} {}  {}",
+            crate::output::bold(&r.name),
+            crate::output::dim(&r.label),
+            desc
+        );
     }
 
-    let copr_count = results.iter().filter(|r| matches!(r.kind, SearchKind::Copr { .. })).count();
+    let copr_count = results
+        .iter()
+        .filter(|r| matches!(r.kind, SearchKind::Copr { .. }))
+        .count();
     let deb_count = results.len() - copr_count;
-    crate::output::step_info(format!("Found {} result(s) — {} Debian, {} COPR", results.len(), deb_count, copr_count));
+    crate::output::step_info(format!(
+        "Found {} result(s) — {} Debian, {} COPR",
+        results.len(),
+        deb_count,
+        copr_count
+    ));
 
     // ── Non-interactive mode: just show results ──
     if yes || !std::io::stdin().is_terminal() {
@@ -1081,10 +1620,15 @@ fn global_search(query: &str, yes: bool) -> SpmResult<()> {
     // ── Interactive selection ──
     let selection = loop {
         let input = {
-            eprint!("  {} Enter number to install (or q to quit): ", crate::output::cyan("?"));
+            eprint!(
+                "  {} Enter number for source-selection guidance (or q to quit): ",
+                crate::output::cyan("?")
+            );
             let _ = std::io::stdout().flush();
             let mut buf = String::new();
-            if std::io::stdin().read_line(&mut buf).is_err() { return Ok(()); }
+            if std::io::stdin().read_line(&mut buf).is_err() {
+                return Ok(());
+            }
             buf.trim().to_lowercase()
         };
         if input == "q" || input == "quit" {
@@ -1101,154 +1645,22 @@ fn global_search(query: &str, yes: bool) -> SpmResult<()> {
     println!();
 
     // ── Show details ──
-    crate::output::step_info(format!("Selected: {} {}", crate::output::bold(&chosen.name), crate::output::dim(&chosen.label)));
+    crate::output::step_info(format!(
+        "Selected: {} {}",
+        crate::output::bold(&chosen.name),
+        crate::output::dim(&chosen.label)
+    ));
     if !chosen.description.is_empty() {
         crate::output::step_info(format!("Description: {}", chosen.description));
     }
 
-    // ── Trust prompt ──
+    // Public search results are discovery hints, never authentication roots.
     match &chosen.kind {
-        SearchKind::Deb => {
-            crate::output::step_info("Source: Debian (sources.debian.org) — official Debian package archive");
-            let trust = prompt_yes("Do you trust Debian mirrors?", true);
-            if !trust {
-                crate::output::step_info("Installation cancelled.");
-                return Ok(());
-            }
-        }
-        SearchKind::Copr { full_name } => {
-            crate::output::step_info(format!("Source: COPR project '{}' — third-party RPM repository", crate::output::bold(full_name)));
-            crate::output::step_warn("COPR repositories are third-party and may contain untrusted software.");
-            if !prompt_yes(&format!("Do you trust '{}'?", full_name), false) {
-                crate::output::step_info("Installation cancelled.");
-                return Ok(());
-            }
-        }
+        SearchKind::Deb => Err(SpmError::config(format!("Public search results are discovery hints. Select an authenticated configured channel explicitly: sudo spm install {} --repo NAME", chosen.name))),
+        SearchKind::Copr { full_name } => Err(SpmError::config(format!(
+            "COPR project '{full_name}' is discovery-only until its release, repository URL and signing-key fingerprint are explicitly configured. Refresh that repository, then install through the authenticated candidate pipeline."
+        ))),
     }
-
-    // ── Cache prompt ──
-    let cache = prompt_yes("Cache the downloaded package for offline use?", true);
-
-    // ── Download/Install ──
-    match &chosen.kind {
-        SearchKind::Deb => {
-            let pkg_name = &chosen.name;
-            crate::output::section(format!("📦 Installing {} from Debian", pkg_name));
-
-            // Check if any configured repo has this package
-            let repos_list = repos::load_repos()?;
-            let has_pkg = repos_list.iter().any(|(rn, rc)| {
-                matches!(rc.source, crate::types::RepoSource::Deb)
-                    && install::repo_has_package(pkg_name, rn, rc)
-            });
-
-            if !has_pkg {
-                // Check if Debian repo is configured
-                let has_debian = repos_list.iter().any(|(n, rc)| {
-                    n == "debian" && matches!(rc.source, crate::types::RepoSource::Deb)
-                });
-
-                if has_debian {
-                    crate::output::step_info("Debian repo configured but package not found — cache may be empty.");
-                    crate::output::step_info("Running 'spm update' to fetch repository metadata...");
-                    repos::update_repos()?;
-
-                    // Check again after update
-                    let repos_list2 = repos::load_repos()?;
-                    let has_pkg2 = repos_list2.iter().any(|(rn, rc)| {
-                        matches!(rc.source, crate::types::RepoSource::Deb)
-                            && install::repo_has_package(pkg_name, rn, rc)
-                    });
-
-                    if !has_pkg2 {
-                        crate::output::step_warn(format!("'{}' not found in Debian repo after update.", pkg_name));
-                        crate::output::step_info("The package may have a different name in Debian. Try searching again.");
-                        return Ok(());
-                    }
-                } else {
-                    // No Debian repo configured — offer to add one
-                    crate::output::step_info("No Debian repository configured for direct download.");
-                    let add_repo = prompt_yes(
-                        "Auto-add Debian repository (bookworm) for direct HTTP download?",
-                        true,
-                    );
-                    if !add_repo {
-                        crate::output::step_info("Installation cancelled.");
-                        return Ok(());
-                    }
-
-                    repos::add_repo(
-                        "debian",
-                        crate::types::RepoSource::Deb,
-                        None,
-                        Some(vec!["https://deb.debian.org/debian".into()]),
-                        None,
-                    )?;
-                    crate::output::step_info("Added Debian repository. Fetching package metadata...");
-                    repos::update_repos()?;
-                }
-            }
-
-            // Install from Debian apt repo with smart mode (library isolation) for cross-distro safety
-            match install::install_package_from_repo(pkg_name, crate::types::RepoSource::Deb, false, true, true, Default::default(), None) {
-                Ok(()) => {
-                    if cache {
-                        let cache_dir = crate::config::paths::archives_dir();
-                        let _ = std::fs::create_dir_all(&cache_dir);
-                        crate::output::step_info(format!("Package cached at {}", cache_dir.display()));
-                    }
-                }
-                Err(e) => {
-                    crate::output::step_warn(format!("Installation failed: {e}"));
-                    crate::output::step_info("This is a Debian package — may have unresolved dependencies on RPM-based systems.");
-                }
-            }
-        }
-        SearchKind::Copr { full_name } => {
-            let arch = crate::util::fs::host_arch();
-            let fedora_rel = fedora_release();
-            let chroot = fedora_rel.as_ref()
-                .map(|rel| format!("fedora-{}-{}", rel, arch))
-                .unwrap_or_else(|| format!("fedora-{}-{}", 40, arch));
-
-            // COPR download URL (RPM-MD format)
-            let repo_base = format!(
-                "https://download.copr.fedorainfracloud.org/results/{}/{}",
-                full_name, chroot
-            );
-
-            // Pure Rust HTTP download (no external dnf needed)
-            match crate::package::fetch::gs::download_rpm_from_repo(&repo_base, &chosen.name) {
-                Ok(rpm_bytes) => {
-                    let rpm_path = format!("/tmp/{}.rpm", chosen.name);
-                    if let Err(e) = std::fs::write(&rpm_path, &rpm_bytes) {
-                        crate::output::step_warn(format!("Failed to write RPM: {e}"));
-                    } else {
-                        crate::output::section(format!("📦 Downloaded {} from COPR", chosen.name));
-                        match crate::package::install::install_local_package(&rpm_path, false, true) {
-                            Ok(()) => {
-                                if cache {
-                                    crate::output::step_info(format!("Package cached at /var/cache/spm/archives/{}.rpm", chosen.name));
-                                }
-                                let _ = std::fs::remove_file(&rpm_path);
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                crate::output::step_warn(format!("Failed to install downloaded RPM: {e}"));
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(crate::error::SpmError::network(
-                        format!("Pure Rust HTTP download failed for COPR package '{}': {e}", chosen.name)
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Detect Fedora release version from /etc/fedora-release
@@ -1289,12 +1701,208 @@ fn percent_encode(s: &str) -> String {
 
 /// Pure path-like check (no filesystem access). Returns true for strings that look like local paths.
 fn is_local_path_string(s: &str) -> bool {
-    s.contains('/') || s.contains('\\')
-        || s.ends_with(".deb") || s.ends_with(".rpm") || s.ends_with(".sam")
+    s.contains('/')
+        || s.contains('\\')
+        || s.ends_with(".deb")
+        || s.ends_with(".rpm")
+        || s.ends_with(".sam")
+}
+
+fn removal_with_review(package: &str, purge: bool, yes: bool) -> SpmResult<()> {
+    use std::io::{IsTerminal, Write};
+    let response = client::send_command("removal-preview", serde_json::json!({"package":package,"purge":purge}))?;
+    let plan = response.get("data").ok_or_else(|| SpmError::other("Missing removal preview"))?;
+    let clean = crate::output::safe_output_text;
+    eprintln!("{} {} ({}) [{}]", if purge { "Purge" } else { "Remove" }, clean(package), clean(plan["version"].as_str().unwrap_or("unknown")), clean(plan["scope"].as_str().unwrap_or("unknown")));
+    eprintln!("Recorded paths selected for removal:");
+    if let Some(paths) = plan["paths"].as_array() { for path in paths { if let Some(path)=path.as_str() { eprintln!("  - {}", clean(path)); } } }
+    if let Some(cache) = plan["shared_cache"].as_str() { eprintln!("  Shared cache (last user): {}", clean(cache)); }
+    eprintln!("Retained:");
+    if let Some(paths) = plan["retained"].as_array() { for path in paths { if let Some(path)=path.as_str() { eprintln!("  {}", clean(path)); } } }
+    eprintln!("{}", clean(plan["note"].as_str().unwrap_or("")));
+    if !yes {
+        if !std::io::stdin().is_terminal() { return Err(SpmError::other("Removal needs terminal confirmation; use -y to approve the displayed plan explicitly")); }
+        eprint!("Continue? [y/N] "); std::io::stderr().flush()?;
+        let mut answer=String::new(); std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") { println!("Cancelled; no package removed"); return Ok(()); }
+    }
+    let token=plan["token"].as_str().ok_or_else(|| SpmError::other("Missing removal plan identity"))?;
+    let response=client::send_command(if purge { "purge" } else { "remove" }, serde_json::json!({"package":package,"yes":true,"removal_token":token}))?;
+    println!("{}",response["message"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn install_environment_batch(
+    names: &[String],
+    yes: bool,
+    limits: Option<&str>,
+    repo: Option<&str>,
+    no_refresh: bool,
+) -> SpmResult<()> {
+    use std::io::{IsTerminal, Write};
+    let limits = limits
+        .map(crate::package::environment::parse_resource_limits)
+        .transpose()?;
+    let response = client::send_command(
+        "environment-prepare",
+        serde_json::json!({"packages": names, "repo": repo, "no_refresh": no_refresh}),
+    )?;
+    let plan: crate::package::environment::install::InstallationPlan = serde_json::from_value(
+        response
+            .get("data")
+            .cloned()
+            .ok_or_else(|| SpmError::other("Missing environment plan"))?,
+    )?;
+    if plan.applications.is_empty() {
+        for error in &plan.preparation_errors {
+            eprintln!(
+                "{} {}",
+                crate::output::red("Not prepared:"),
+                crate::output::safe_output_text(error)
+            );
+        }
+        return Err(SpmError::other("No application was ready for activation. Review the specific preparation error; --system does not bypass unsupported scripts."));
+    }
+    println!(
+        "\nInstallation plan · {} applications",
+        plan.applications.len()
+    );
+    if let Some(limits) = &limits {
+        println!(
+            "Explicit per-application resource limits: {} MiB, CPU {}/{} period, {} tasks",
+            limits.memory_bytes / 1048576,
+            limits.cpu_quota,
+            limits.cpu_period,
+            limits.tasks
+        );
+    }
+    println!(
+        "{:<24} {:<16} {:<14} CONFIDENCE",
+        "APPLICATION", "RUNTIME", "PERMISSIONS"
+    );
+    for app in &plan.applications {
+        let runtime = format!("{:<16?}", app.recommendation.mode);
+        let runtime = if app.recommendation.mode == crate::package::environment::RuntimeMode::Direct
+        {
+            crate::output::green(runtime)
+        } else {
+            crate::output::cyan(runtime)
+        };
+        println!(
+            "{:<24} {} {:<14?} {}",
+            app.descriptor.application,
+            runtime,
+            app.recommendation.permissions,
+            app.recommendation.confidence
+        );
+        if let Some(root) = app.descriptor.objects.first() {
+            println!(
+                "  Build: {} {} [{} / {}]",
+                root.name, root.version, root.repository, root.architecture
+            );
+        }
+        for object in app.descriptor.objects.iter().skip(1) {
+            println!("  Additional payload: {} {} [{} / {}]", object.name, object.version, object.repository, object.architecture);
+        }
+        for evidence in &app.dependency_evidence {
+            use crate::package::capability::Satisfaction;
+            match &evidence.satisfaction {
+                Satisfaction::Package { repository, package, package_version, architecture, provided_relation, provided_version, archive_bytes } =>
+                    println!("  Requirement: {} needs {} -> {} {} [{} / {}], capability range {:?} {}, archive {} bytes", evidence.consumer, evidence.requirement, package, package_version, repository, architecture, provided_relation, provided_version.as_deref().unwrap_or("unversioned"), archive_bytes),
+                Satisfaction::HostAbi { path, .. } => println!("  Host ABI: {} needs {} -> {} (ELF architecture/version definitions verified; not package configuration)", evidence.consumer, evidence.requirement, path.display()),
+                Satisfaction::Engine { feature_version } => println!("  Archive feature: {} needs {} -> independent SPM support {}", evidence.consumer, evidence.requirement, feature_version),
+            }
+        }
+        let commands = crate::package::environment::entrypoints::discover(&app.descriptor)?;
+        for command in commands { println!("  Published command: {} -> managed {}", command.name, command.executable.display()); }
+        for record in &app.descriptor.runtime.initialization {
+            println!("  Native initialization: {} {} ({}): {}", record.package, record.phase, record.script_digest, record.result);
+            println!("{}", crate::output::safe_output_text(&serde_json::to_string_pretty(&record.actions)?));
+        }
+        for reason in &app.recommendation.reasons {
+            println!("  Reason: {reason}");
+        }
+        for warning in &app.recommendation.warnings {
+            println!("  {} {warning}", crate::output::yellow("Notice:"));
+        }
+    }
+    println!(
+        "Archive bytes for new objects: {}\nNew immutable payload bytes: {}\nReused objects: {}",
+        plan.download_bytes, plan.new_object_bytes, plan.reused_objects
+    );
+    println!("Preparation downloads authenticated archives for inspection; no application is activated yet.");
+    for error in &plan.preparation_errors {
+        println!("{} {error}", crate::output::red("Not prepared:"));
+    }
+    let mut excluded = Vec::new();
+    let mut restricted = Vec::new();
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(SpmError::other("Interactive approval requires a terminal; use -y to accept ordinary recommendations"));
+        }
+        loop {
+            print!("Proceed? [Y/n/details/exclude NAME/restrict NAME] ");
+            std::io::stdout().flush()?;
+            let mut input = String::new();
+            if std::io::stdin().read_line(&mut input)? == 0 {
+                return Err(SpmError::other("Installation cancelled"));
+            }
+            let input = input.trim();
+            match input {
+                "" | "y" | "Y" => break,
+                "n" | "N" => return Ok(()),
+                "details" => println!("{}", serde_json::to_string_pretty(&plan)?),
+                _ => {
+                    let (action, name) = input.split_once(' ').unwrap_or((input, ""));
+                    if !plan
+                        .applications
+                        .iter()
+                        .any(|a| a.descriptor.application == name)
+                    {
+                        println!("Unknown application");
+                        continue;
+                    }
+                    match action {
+                        "exclude" => {
+                            excluded.push(name.to_owned());
+                            println!("Plan updated: {name} excluded");
+                        }
+                        "restrict" => {
+                            restricted.push(name.to_owned());
+                            println!("Plan updated: {name} restricted: no network or home access, writes only in private /tmp. Desktop compatibility is limited.");
+                        }
+                        _ => println!("Select one of the displayed actions"),
+                    }
+                }
+            }
+        }
+    }
+    let response = client::send_command(
+        "environment-activate",
+        serde_json::json!({"token": plan.token, "excluded": excluded, "restricted": restricted, "limits": limits}),
+    )?;
+    println!("{}", response["message"].as_str().unwrap_or(""));
+    if response["data"]["success"].as_bool() == Some(false) {
+        return Err(SpmError::other(
+            "Some applications were not activated; inspect the per-application outcomes above",
+        ));
+    }
+    println!("System commands are published in /usr/local/bin. Ensure that directory is on the PATH of the shell that will run them.");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_no_refresh_and_purge_approval_are_explicit_cli_options() {
+        let parsed=SpmArgs::try_parse_from(["spm","install","--no-refresh","fastfetch"]).unwrap();
+        assert!(matches!(parsed.command, SpmCommand::Install { no_refresh:true, .. }));
+        let parsed=SpmArgs::try_parse_from(["spm","purge","fixture"]).unwrap();
+        assert!(matches!(parsed.command, SpmCommand::Purge { yes:false, .. }));
+        let parsed=SpmArgs::try_parse_from(["spm","purge","-y","fixture"]).unwrap();
+        assert!(matches!(parsed.command, SpmCommand::Purge { yes:true, .. }));
+    }
+
     use super::*;
 
     #[test]
@@ -1379,5 +1987,135 @@ mod tests {
         // The test environment may be anything; just ensure it doesn't panic
         let _ = rel;
     }
-}
+    #[test]
+    fn repository_recovery_commands_are_available() {
+        for argv in [
+            vec!["spm", "repo", "doctor", "--offline"],
+            vec!["spm", "repo", "doctor", "--fix", "--offline"],
+            vec!["spm", "repo", "enable", "debian"],
+            vec!["spm", "repo", "disable", "debian"],
+        ] {
+            assert!(
+                SpmArgs::try_parse_from(&argv).is_ok(),
+                "missing command: {argv:?}"
+            );
+        }
+    }
 
+    #[test]
+    fn update_supports_explicit_watch_cancel_and_force() {
+        for flag in ["--watch", "--cancel", "--force", "--status"] {
+            assert!(
+                SpmArgs::try_parse_from(["spm", "update", flag]).is_ok(),
+                "missing {flag}"
+            );
+        }
+        assert!(SpmArgs::try_parse_from(["spm", "update", "--force", "--watch"]).is_err());
+    }
+
+    #[test]
+    fn help_describes_native_setup_and_current_environment_options() {
+        use clap::CommandFactory;
+        let mut command = SpmArgs::command();
+        let install = command
+            .find_subcommand_mut("install")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for option in [
+            "--auto-environment",
+            "--resource-limits",
+            "--system",
+            "--repo",
+        ] {
+            assert!(install.contains(option));
+        }
+        assert!(install.contains("not a guarantee of stability"));
+        let init = command
+            .find_subcommand_mut("init")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!init.contains("dnf"));
+        assert!(!init.contains("apt"));
+        assert!(!init.contains("Reinstall bundled"));
+        let repo = command
+            .find_subcommand_mut("repo")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(repo.contains("repo doctor"));
+    }
+
+    #[test]
+    fn repository_channels_replace_all_family_and_version_switches() {
+        for flag in ["--stable-debian", "--newest-redhat", "--prefer-newest"] {
+            assert!(SpmArgs::try_parse_from(["spm", "install", "example", flag]).is_err());
+            assert!(SpmArgs::try_parse_from(["spm", "upgrade", "example", flag]).is_err());
+        }
+        assert!(
+            SpmArgs::try_parse_from(["spm", "install", "example", "--repo", "channel"]).is_ok()
+        );
+        assert!(SpmArgs::try_parse_from(["spm", "upgrade", "--repo", "channel"]).is_err());
+        assert!(SpmArgs::try_parse_from(["spm", "sync", "--files"]).is_err());
+        assert!(SpmArgs::try_parse_from(["spm", "sync", "--list"]).is_ok());
+        assert!(SpmArgs::try_parse_from(["spm", "repo", "priority", "channel", "10"]).is_ok());
+    }
+
+    #[test]
+    fn script_and_authentication_exceptions_have_independent_explicit_interfaces() {
+        assert!(
+            SpmArgs::try_parse_from(["spm", "install", "./app.deb", "--allow-unsigned-local"])
+                .is_ok()
+        );
+        for args in [
+            vec!["spm", "install", "./app.deb", "--allow-host-script"],
+            vec![
+                "spm",
+                "install",
+                "./app.deb",
+                "--system",
+                "--allow-host-script",
+            ],
+            vec!["spm", "install", "./app.deb", "--acknowledge-system-risk"],
+        ] {
+            assert!(SpmArgs::try_parse_from(args).is_err());
+        }
+        assert!(SpmArgs::try_parse_from([
+            "spm",
+            "install",
+            "./app.deb",
+            "--system",
+            "--allow-host-script",
+            "--acknowledge-system-risk",
+            "--allow-unsigned-local"
+        ])
+        .is_ok());
+        let args = SpmArgs::try_parse_from([
+            "spm",
+            "install",
+            "repository-app",
+            "--allow-unsigned-local",
+            "-y",
+        ])
+        .unwrap();
+        assert!(args
+            .execute()
+            .unwrap_err()
+            .to_string()
+            .contains("requires one local"));
+        let id = "a".repeat(64);
+        for action in ["inspect", "cancel", "renew", "inspect-host"] {
+            assert!(SpmArgs::try_parse_from(["spm", "scripts", action, id.as_str()]).is_ok());
+        }
+        assert!(SpmArgs::try_parse_from(["spm", "scripts", "authorize", id.as_str()]).is_err());
+        assert!(SpmArgs::try_parse_from([
+            "spm",
+            "scripts",
+            "authorize",
+            id.as_str(),
+            "--allow-unsupported-script"
+        ])
+        .is_ok());
+    }
+}

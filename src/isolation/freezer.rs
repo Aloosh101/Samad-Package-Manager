@@ -9,6 +9,12 @@ use crate::error::{SpmError, SpmResult};
 #[derive(Debug)]
 pub struct ProcessFreezer;
 
+impl Default for ProcessFreezer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcessFreezer {
     pub fn new() -> Self {
         Self
@@ -122,13 +128,15 @@ impl ProcessFreezer {
             if line.starts_with("Uid:") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 2 {
-                    return parts[1]
-                        .parse::<u32>()
-                        .map_err(|e| SpmError::other(format!("invalid Uid in /proc/{pid}/status: {e}")));
+                    return parts[1].parse::<u32>().map_err(|e| {
+                        SpmError::other(format!("invalid Uid in /proc/{pid}/status: {e}"))
+                    });
                 }
             }
         }
-        Err(SpmError::other(format!("could not find Uid in /proc/{pid}/status")))
+        Err(SpmError::other(format!(
+            "could not find Uid in /proc/{pid}/status"
+        )))
     }
 }
 
@@ -181,5 +189,4 @@ mod tests {
         assert!(result.is_ok());
         assert!(!result.unwrap(), "current process is not stopped");
     }
-
 }

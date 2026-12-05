@@ -11,11 +11,11 @@ pub mod install;
 pub mod policy;
 pub mod query;
 pub mod resolver;
-pub mod sandbox;
-pub mod solver;
 pub mod rpm;
 pub mod sam;
+pub mod sandbox;
 pub mod scripts;
+pub mod solver;
 pub mod store;
 pub mod transaction;
 pub mod triggers;
@@ -31,3 +31,13 @@ mod tests {
         let _ = crate::package::resolver::bump_dep_cache_epoch;
     }
 }
+
+pub mod journal;
+
+pub mod runtime;
+
+pub mod candidate;
+pub mod capability;
+pub mod compatibility;
+
+pub mod environment;

@@ -11,7 +11,7 @@ fn main() {
 
     let args = spm::cli::args::SpmArgs::parse();
     if let Err(e) = args.execute() {
-        eprintln!("{}", e.format_user_error());
+        eprintln!("{}", spm::output::red(e.format_user_error()));
         std::process::exit(1);
     }
 }
@@ -23,6 +23,9 @@ mod tests {
     #[test]
     fn test_error_formatting() {
         let e = SpmError::package_already_installed("nginx");
-        assert_eq!(e.format_user_error(), "Package 'nginx' is already installed. Use --replace to reinstall.");
+        assert_eq!(
+            e.format_user_error(),
+            "Package 'nginx' is already installed. Use --replace to reinstall."
+        );
     }
 }

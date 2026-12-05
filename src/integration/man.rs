@@ -32,20 +32,19 @@ pub fn update_man_db(mandir: &Path) -> SpmResult<()> {
             continue;
         }
 
-        let name_part = if filename.ends_with(".gz") {
-            &filename[..filename.len() - 3]
-        } else if filename.ends_with(".bz2") {
-            &filename[..filename.len() - 4]
-        } else {
-            &filename[..filename.len() - 3]
+        let Some(name_part) = filename
+            .strip_suffix(".gz")
+            .or_else(|| filename.strip_suffix(".bz2"))
+            .or_else(|| filename.strip_suffix(".xz"))
+        else {
+            continue;
         };
 
         if let Some((section, _rest)) = name_part.split_once('.') {
             let man_name = section;
             let content = read_compressed_man(path);
             if let Some(description) = extract_name_description(&content) {
-                whatis_entries
-                    .push(format!("{} ({})  - {}\n", man_name, section, description));
+                whatis_entries.push(format!("{} ({})  - {}\n", man_name, section, description));
             }
         }
     }

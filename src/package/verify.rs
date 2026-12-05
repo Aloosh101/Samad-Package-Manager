@@ -12,12 +12,17 @@ use crate::package::store;
 /// and available library paths on the system.
 pub fn verify_elf_deps(package_name: &str) -> SpmResult<Vec<String>> {
     let conn = crate::db::get_connection()?;
-    let pkg = crate::db::get_installed_package(&conn, package_name)?
-        .ok_or_else(|| SpmError::package_not_found(format!("Package '{package_name}' is not installed")))?;
+    let pkg = crate::db::get_installed_package(&conn, package_name)?.ok_or_else(|| {
+        SpmError::package_not_found(format!("Package '{package_name}' is not installed"))
+    })?;
 
     let store_hash = match pkg.store_hash {
         Some(ref h) => h.clone(),
-        None => return Err(SpmError::other(format!("Package '{package_name}' has no store hash"))),
+        None => {
+            return Err(SpmError::other(format!(
+                "Package '{package_name}' has no store hash"
+            )))
+        }
     };
 
     let origin = store::origin_from_format(&pkg.format);
@@ -30,80 +35,100 @@ pub fn verify_elf_deps(package_name: &str) -> SpmResult<Vec<String>> {
         )));
     }
 
-    let elfs = store::find_elf_files(&store_path);
-    if elfs.is_empty() {
-        return Ok(vec!["No ELF files found in package".to_string()]);
+    verify_elf_tree(&store_path, &[])
+}
+
+pub(crate) const HOST_LIBRARY_DIRS: &[&str] = &[
+    "/lib64",
+    "/usr/lib64",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib",
+    "/usr/lib",
+];
+fn compatible_host_core(consumer: &elf::ElfMetadata, soname: &str) -> SpmResult<bool> {
+    if !crate::package::policy::is_core_soname(soname) {
+        return Ok(false);
     }
-
-    let lib_dirs = store::find_lib_dirs(&store_path);
-    let mut unresolved: Vec<String> = Vec::new();
-
-    for elf_path in &elfs {
-        let needed = match elf::get_dynamic_dependencies(elf_path) {
-            Ok(n) => n,
-            Err(e) => {
-                unresolved.push(format!("{}: failed to parse: {}", elf_path.display(), e));
-                continue;
-            }
-        };
-
-        for soname in &needed {
-            if resolve_library(soname, &lib_dirs) {
-                continue;
-            }
-            unresolved.push(format!(
-                "{}: NEEDED '{}' not found",
-                elf_path.display(),
-                soname,
-            ));
+    for directory in HOST_LIBRARY_DIRS {
+        let candidate = Path::new(directory).join(soname);
+        if candidate.is_file()
+            && elf::validate_compatibility(consumer, soname, &elf::inspect_elf(&candidate)?).is_ok()
+        {
+            return Ok(true);
         }
     }
+    Ok(false)
+}
 
+/// Verify all consumers in a package against explicit package/dependency roots.
+/// No host filename-prefix fallback is performed.
+pub fn verify_elf_tree(
+    root: &Path,
+    dependency_roots: &[std::path::PathBuf],
+) -> SpmResult<Vec<String>> {
+    let consumers = crate::package::fetch::elf_scan::scan_elf_metadata(root)?;
+    let mut providers = consumers.clone();
+    for dependency in dependency_roots {
+        providers.extend(crate::package::fetch::elf_scan::scan_elf_metadata(
+            dependency,
+        )?);
+    }
+    let mut unresolved = Vec::new();
+    for (path, consumer) in &consumers {
+        for soname in &consumer.needed {
+            if !providers.iter().any(|(_, provider)| {
+                elf::validate_compatibility(consumer, soname, provider).is_ok()
+            }) && !compatible_host_core(consumer, soname)?
+            {
+                unresolved.push(format!(
+                    "{}: no compatible provider for '{}' (SONAME, architecture, symbol versions)",
+                    path.display(),
+                    soname
+                ));
+            }
+        }
+    }
     Ok(unresolved)
 }
 
-/// Verify a specific ELF file's dependencies.
 pub fn verify_elf_file(path: &Path) -> SpmResult<Vec<String>> {
-    if !crate::util::fs::is_elf(path) {
-        return Err(SpmError::other(format!("Not an ELF file: {}", path.display())));
-    }
-
-    let needed = elf::get_dynamic_dependencies(path)?;
-    let lib_dirs: Vec<std::path::PathBuf> = vec![
-        Path::new("/usr/lib").to_path_buf(),
-        Path::new("/usr/lib64").to_path_buf(),
-        Path::new("/lib").to_path_buf(),
-        Path::new("/lib64").to_path_buf(),
-        Path::new("/usr/lib/x86_64-linux-gnu").to_path_buf(),
+    let consumer = elf::inspect_elf(path)?;
+    let directories = [
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
     ];
-
-    let mut unresolved: Vec<String> = Vec::new();
-    for soname in &needed {
-        if resolve_library(soname, &lib_dirs) {
-            continue;
+    let mut unresolved = Vec::new();
+    for soname in &consumer.needed {
+        if Path::new(soname).components().count() != 1 || soname == "." || soname == ".." {
+            return Err(SpmError::invalid_format("Unsafe ELF NEEDED name"));
         }
-        unresolved.push(format!("NEEDED '{}' not found", soname));
-    }
-
-    Ok(unresolved)
-}
-
-/// Try to find a library by SONAME in a list of library directories.
-fn resolve_library(soname: &str, lib_dirs: &[std::path::PathBuf]) -> bool {
-    for dir in lib_dirs {
-        let candidate = dir.join(soname);
-        if candidate.exists() {
-            return true;
-        }
-        // Also try with lib prefix if the soname doesn't start with "lib"
-        if !soname.starts_with("lib") && !soname.starts_with("ld-") {
-            let with_prefix = dir.join(format!("lib{}", soname));
-            if with_prefix.exists() {
-                return true;
+        let mut found = false;
+        for directory in directories {
+            let candidate = Path::new(directory).join(soname);
+            match std::fs::metadata(&candidate) {
+                Ok(_) => {
+                    let provider = elf::inspect_elf(&candidate)?;
+                    if elf::validate_compatibility(&consumer, soname, &provider).is_ok() {
+                        found = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
+        if !found {
+            unresolved.push(format!("No compatible ELF provider for '{soname}'"));
+        }
     }
-    false
+    Ok(unresolved)
 }
 
 /// Run verification on all installed packages and report unresolved libs.
@@ -129,24 +154,4 @@ pub fn verify_all_packages() -> SpmResult<Vec<(String, Vec<String>)>> {
     }
 
     Ok(results)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_resolve_library_found() {
-        let dirs = vec![Path::new("/usr/lib").to_path_buf()];
-        // This test depends on system having libc.so.6 in /usr/lib
-        let has_libc = resolve_library("libc.so.6", &dirs);
-        // On any Linux system, libc.so.6 should always be there
-        assert!(has_libc, "libc.so.6 should always be resolvable on Linux");
-    }
-
-    #[test]
-    fn test_resolve_library_not_found() {
-        let dirs = vec![std::env::temp_dir()];
-        assert!(!resolve_library("libnonexistent.so.99", &dirs));
-    }
 }

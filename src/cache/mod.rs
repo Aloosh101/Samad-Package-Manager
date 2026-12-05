@@ -93,7 +93,10 @@ pub fn shared_package_dir(hash: &str) -> PathBuf {
 }
 
 pub fn user_spm_dir(user_home: &str) -> PathBuf {
-    PathBuf::from(user_home).join(".local").join("share").join("spm")
+    PathBuf::from(user_home)
+        .join(".local")
+        .join("share")
+        .join("spm")
 }
 
 pub fn user_bin_dir(user_home: &str) -> PathBuf {
@@ -119,8 +122,9 @@ pub fn copy_to_shared_cache(source_dir: &Path, hash: &str) -> SpmResult<(PathBuf
         return Ok((dest_dir, false));
     }
     if let Some(parent) = dest_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SpmError::other(format!("Cannot create shared cache parent {parent:?}: {e}")))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            SpmError::other(format!("Cannot create shared cache parent {parent:?}: {e}"))
+        })?;
     }
     let tmp = dest_dir.with_extension("tmp");
     if tmp.exists() {
@@ -128,11 +132,10 @@ pub fn copy_to_shared_cache(source_dir: &Path, hash: &str) -> SpmResult<(PathBuf
     }
     copy_dir_all(source_dir, &tmp)?;
     set_perms_recursive(&tmp, 0o755, 0o644)?;
-    fs::rename(&tmp, &dest_dir)
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&tmp);
-            SpmError::other(format!("Cannot rename to {dest_dir:?}: {e}"))
-        })?;
+    fs::rename(&tmp, &dest_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp);
+        SpmError::other(format!("Cannot rename to {dest_dir:?}: {e}"))
+    })?;
     Ok((dest_dir, true))
 }
 
@@ -156,56 +159,12 @@ fn set_perms_recursive(dir: &Path, dir_mode: u32, file_mode: u32) -> SpmResult<(
     Ok(())
 }
 
-pub fn create_user_symlinks(hash: &str, user_home: &str) -> SpmResult<Vec<String>> {
-    let pkg_dir = shared_package_dir(hash);
-    if !pkg_dir.exists() {
-        return Err(SpmError::other(format!(
-            "Shared package not found in cache: {hash}"
-        )));
-    }
-    let bin_dir = user_bin_dir(user_home);
-    fs::create_dir_all(&bin_dir)?;
-
-    let mut created = Vec::new();
-    // Look for executables in common binary paths within the extracted package
-    for subdir in &["usr/bin", "usr/local/bin", "bin"] {
-        let src_dir = pkg_dir.join(subdir);
-        if !src_dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&src_dir)? {
-            let entry = entry?;
-            let ftype = entry.file_type()?;
-            if !ftype.is_file() && !ftype.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy().to_string();
-            let src = entry.path();
-            let dest = bin_dir.join(&name_str);
-
-            if dest.exists() || dest.is_symlink() {
-                let _ = fs::remove_file(&dest);
-            }
-            std::os::unix::fs::symlink(&src, &dest)?;
-            created.push(name_str);
-        }
-    }
-    Ok(created)
+pub mod user_links;
+pub fn create_user_symlinks(hash: &str, user_home: &str, uid: u32) -> SpmResult<Vec<String>> {
+    user_links::dispatch(user_links::Request { uid, home: user_home.into(), package: shared_package_dir(hash), remove: false })
 }
-
-pub fn remove_user_symlinks(user_home: &str, files: &[String]) -> SpmResult<()> {
-    let bin_dir = user_bin_dir(user_home);
-    if !bin_dir.exists() {
-        return Ok(());
-    }
-    for file_name in files {
-        let dest = bin_dir.join(file_name);
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-    }
-    Ok(())
+pub fn remove_user_symlinks(hash: &str, user_home: &str, uid: u32) -> SpmResult<()> {
+    user_links::dispatch(user_links::Request { uid, home: user_home.into(), package: shared_package_dir(hash), remove: true }).map(|_| ())
 }
 
 pub fn remove_shared_package(hash: &str) -> SpmResult<()> {
@@ -214,7 +173,11 @@ pub fn remove_shared_package(hash: &str) -> SpmResult<()> {
         fs::remove_dir_all(&dir)?;
         // Clean up empty shard directories
         if let Some(parent) = dir.parent() {
-            if parent.read_dir().map(|mut i| i.next().is_none()).unwrap_or(false) {
+            if parent
+                .read_dir()
+                .map(|mut i| i.next().is_none())
+                .unwrap_or(false)
+            {
                 let _ = fs::remove_dir(parent);
             }
         }
@@ -231,7 +194,11 @@ pub fn remove_shared_file(hash: &str) -> SpmResult<()> {
 
         // Try to clean up empty shard directories (best-effort)
         if let Some(parent) = path.parent() {
-            if parent.read_dir().map(|mut i| i.next().is_none()).unwrap_or(false) {
+            if parent
+                .read_dir()
+                .map(|mut i| i.next().is_none())
+                .unwrap_or(false)
+            {
                 let _ = fs::remove_dir(parent);
             }
         }
@@ -255,7 +222,9 @@ pub fn store_package(source: &Path, hash: &str) -> SpmResult<PathBuf> {
 }
 
 pub fn verify_hash(path: &Path, expected_hash: &str) -> SpmResult<()> {
-    let path_str = path.to_str().ok_or_else(|| SpmError::invalid_format(format!("Non-UTF-8 path: {:?}", path)))?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| SpmError::invalid_format(format!("Non-UTF-8 path: {:?}", path)))?;
     let computed = crate::util::hash::hash_file(path_str)?;
     if computed != expected_hash {
         return Err(SpmError::invalid_format(format!(
@@ -267,7 +236,11 @@ pub fn verify_hash(path: &Path, expected_hash: &str) -> SpmResult<()> {
 }
 
 pub fn deploy_to_user(sam_path: &Path, _user_id: u32, user_home: &str) -> SpmResult<PathBuf> {
-    let bin_dir = PathBuf::from(user_home).join(".local").join("share").join("spm").join("bin");
+    let bin_dir = PathBuf::from(user_home)
+        .join(".local")
+        .join("share")
+        .join("spm")
+        .join("bin");
     fs::create_dir_all(&bin_dir)
         .map_err(|e| SpmError::other(format!("Cannot create {bin_dir:?}: {e}")))?;
 
@@ -283,7 +256,9 @@ pub fn deploy_to_user(sam_path: &Path, _user_id: u32, user_home: &str) -> SpmRes
     for entry in walkdir::WalkDir::new(&extract_dir).min_depth(1) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            let relative = entry.path().strip_prefix(&extract_dir)
+            let relative = entry
+                .path()
+                .strip_prefix(&extract_dir)
                 .map_err(|e| SpmError::other(format!("Path error: {e}")))?;
             let dest = bin_dir.join(relative);
             if let Some(parent) = dest.parent() {
@@ -310,7 +285,11 @@ pub fn deploy_to_user(sam_path: &Path, _user_id: u32, user_home: &str) -> SpmRes
 }
 
 pub fn remove_user_binaries(hash: &str, user_home: &str) -> SpmResult<()> {
-    let bin_dir = PathBuf::from(user_home).join(".local").join("share").join("spm").join("bin");
+    let bin_dir = PathBuf::from(user_home)
+        .join(".local")
+        .join("share")
+        .join("spm")
+        .join("bin");
     if !bin_dir.exists() {
         return Ok(());
     }
@@ -328,7 +307,11 @@ pub fn remove_user_binaries(hash: &str, user_home: &str) -> SpmResult<()> {
     }
 
     if extract_dir.exists() {
-        for entry in walkdir::WalkDir::new(&extract_dir).min_depth(1).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&extract_dir)
+            .min_depth(1)
+            .into_iter()
+            .flatten()
+        {
             if entry.file_type().is_file() {
                 if let Ok(relative) = entry.path().strip_prefix(&extract_dir) {
                     let dest = bin_dir.join(relative);
@@ -356,9 +339,14 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> SpmResult<()> {
     fs::create_dir_all(dst)?;
     for entry in walkdir::WalkDir::new(src).min_depth(1) {
         let entry = entry?;
-        let relative = entry.path().strip_prefix(src)
+        let relative = entry
+            .path()
+            .strip_prefix(src)
             .map_err(|e| SpmError::other(format!("Strip prefix error: {e}")))?;
-        if relative.components().any(|c| c == std::path::Component::ParentDir) {
+        if relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(SpmError::other(format!(
                 "Path traversal detected: '{}'",
                 relative.display()
@@ -379,12 +367,26 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> SpmResult<()> {
             }
         }
     }
+    for entry in walkdir::WalkDir::new(src).min_depth(1).contents_first(true) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            let relative = entry
+                .path()
+                .strip_prefix(src)
+                .map_err(|error| SpmError::other(error.to_string()))?;
+            fs::set_permissions(
+                dst.join(relative),
+                fs::metadata(entry.path())?.permissions(),
+            )?;
+        }
+    }
+
     Ok(())
 }
 
 pub fn hash_file(path: &str) -> SpmResult<String> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| SpmError::other(format!("Cannot open {path}: {e}")))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| SpmError::other(format!("Cannot open {path}: {e}")))?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)
         .map_err(|e| SpmError::other(format!("Cannot read {path}: {e}")))?;
@@ -415,7 +417,10 @@ mod tests {
         let p = shared_file_path("a");
         let s = p.to_string_lossy();
         // Short hashes (<2 chars) go directly, no sharding
-        assert!(s.ends_with("/a"), "expected no sharding for short hash, got {s}");
+        assert!(
+            s.ends_with("/a"),
+            "expected no sharding for short hash, got {s}"
+        );
     }
 
     #[test]
@@ -454,7 +459,10 @@ mod tests {
     fn test_verify_hash_mismatch() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"hello").unwrap();
-        let result = verify_hash(tmp.path(), "0000000000000000000000000000000000000000000000000000000000000000");
+        let result = verify_hash(
+            tmp.path(),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(err.contains("Hash mismatch"));
@@ -483,7 +491,10 @@ mod tests {
 
     #[test]
     fn test_copy_dir_all_invalid_source() {
-        let result = copy_dir_all(Path::new("/nonexistent-dir-12345"), Path::new("/tmp/spm-test-dest-12345"));
+        let result = copy_dir_all(
+            Path::new("/nonexistent-dir-12345"),
+            Path::new("/tmp/spm-test-dest-12345"),
+        );
         assert!(result.is_err());
         // Cleanup
         let _ = std::fs::remove_dir_all("/tmp/spm-test-dest-12345");
@@ -497,7 +508,10 @@ mod tests {
 
     #[test]
     fn test_deploy_shared_file_nonexistent_hash() {
-        let result = deploy_shared_file("nonexistent-hash-99999", Path::new("/tmp/spm-test-deploy-nonexistent"));
+        let result = deploy_shared_file(
+            "nonexistent-hash-99999",
+            Path::new("/tmp/spm-test-deploy-nonexistent"),
+        );
         assert!(result.is_err());
     }
 

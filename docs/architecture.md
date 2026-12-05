@@ -1,3 +1,5 @@
+> Current hardening behavior and operational limits: [hardening-status.md](hardening-status.md).
+
 # SPM Architecture
 
 SPM is a universal Linux package manager written in Rust. It installs `.deb`, `.rpm`, and native `.sam` packages across distributions with BLAKE3 content-addressed deduplication, PubGrub dependency resolution, Linux namespace sandboxing, Ed25519 signature verification, and atomic SQLite transactions.
@@ -10,10 +12,10 @@ SPM is a universal Linux package manager written in Rust. It installs `.deb`, `.
 
 | Principle | Implementation |
 |-----------|---------------|
-| **Pure Rust** — zero shell-out to dpkg/rpm/apt/dnf | Every format parser (ar, cpio, deb822, RPM header) written from scratch in `src/package/extract/` |
+| **Pure Rust** — native metadata and archive handling | Every format parser (ar, cpio, deb822, RPM header) written from scratch in `src/package/extract/` |
 | **Atomic transactions** — install either fully succeeds or fully rolls back | `TransactionEngine` + `RollbackGuard` in `src/package/transaction.rs` |
 | **Content-addressed storage** — same bytes stored once | BLAKE3 hash → `store/{origin}/{shard}/{hash}/file` in `src/store/deduplication.rs` |
-| **Cross-distro sovereignty** — no vendor lock-in | `RepoSource::Deb/Rpm/Native` + smart mode with RPATH isolation in `src/package/install/mod.rs` |
+| **Cross-distro sovereignty** — no vendor lock-in | `RepoSource::Deb/Rpm/Native` + smart mode with process-local loader isolation in `src/package/install/mod.rs` |
 | **Sandbox-first security** — isolation levels from PATH-only to full seccomp+landlock | `SandboxBuilder` in `src/package/sandbox/mod.rs` |
 | **Thin client** — `spm` is a pure relay to `spmd` | All 27+ commands sent as JSON over `/run/spm.sock`; `spm` fails if daemon is down |
 | **Offline-first LAN** — local cache + peer discovery | Dependency cache with TTL in `src/package/resolver/cache.rs` |
@@ -146,7 +148,7 @@ src/
 ├── output.rs         # terminal output helpers (section, step, colors)
 ├── verify.rs         # Ed25519 signature verification
 ├── fsck.rs           # integrity check
-├── sync.rs           # DB ↔ filesystem sync
+├── sync.rs           # Separate, bounded external application observation inventory
 ├── kernel.rs         # GPU detection, package suggestions
 ├── bootstrap.rs      # init_system, install_daemon_service
 ├── index.rs          # SONAME index build
@@ -202,7 +204,7 @@ Clap derive structs organising 30+ subcommands. Every command is dispatched via 
 | `Cleanup` | — | Clean orphaned files / cache |
 | `Config` | — | Show / set config |
 | `Group` | — | Manage spm UNIX group |
-| `Sync` | — | Sync DB with system state |
+| `Sync` | `--path`, `--list`, `--prune` | Discover external applications locally; separate observations |
 | `Fsck` | — | Integrity check |
 | `Init` | — | Bootstrap fresh system |
 
@@ -278,7 +280,7 @@ Manages the `spm` UNIX group. Daemon checks `SO_PEERCRED` group membership befor
 ### `repos.rs` (~1070 lines) — Repository Management
 - `load_repos()`: reads `/etc/spm/repos.d/*.list` as TOML, sorted by `priority`
 - `add_repo()`, `remove_repo()`: manage repo definitions
-- `update_repos()`: triggers apt/dnf/native repo update
+- `update_repos()`: updates Debian-family, RPM-family and native repositories
 - `create_repo()`: initialise a new repo directory structure
 - `publish_package()`: copy + sign a package into a repo
 - `generate_signing_key()`: Ed25519 key pair generation
@@ -360,13 +362,13 @@ Non-root installs into user's home directory (`~/.local/spm/`). Files hardlinked
 ### `fetch/mod.rs` (~1100 lines) — Package Fetching
 ```
 fetch_and_extract(name, version, repo):
-  → fetch_apt_to_temp  (HTTP .deb from mirror)
-  → fetch_dnf_to_temp  (HTTP .rpm from mirror)
+  → fetch_deb_to_temp  (HTTP .deb from mirror)
+  → fetch_rpm_to_temp  (HTTP .rpm from mirror)
   → fetch_native_to_temp (HTTP .sam from mirror)
   → verify checksums
   → return FetchedPackage
 ```
-Cross-format fallback chain: HTTP → apt-get download → dnf download.
+Exact authenticated candidates supply archive URLs, digests and repository provenance. SPM downloads and extracts them natively; there is no external package-engine download fallback.
 
 ### `extract/deb.rs` — Pure Rust `.deb` Extractor
 Parses `ar` archive header, extracts `control.tar.*` and `data.tar.*`. Handles xz/gz/zstd compression. No `dpkg-deb` required.
@@ -388,7 +390,7 @@ TransactionEngine::execute(plan)              → fetch, verify, extract, hardli
 
 ### `scripts.rs` (~520 lines) — Script Execution
 - `run_script()`: executes with `PR_SET_NO_NEW_PRIVS`, capability drop, rlimit, PID namespace
-- `run_script_in_sandbox()`: chrooted sandbox + `unshare(CLONE_NEWNS|NEWPID)` + capability drop + `setrlimit` in `pre_exec`
+- `run_script_in_sandbox()`: supplied chroot runtime, mount namespace, capability drop and resource limits; this direct script runner does not provide PID isolation. User application sandboxes use the separate PID namespace worker.
 
 ### `query.rs` (~580 lines) — Package Queries
 - `search_packages()`, `package_info()`, `list_package_files()`
@@ -505,7 +507,7 @@ Tokio-based UNIX socket server at `/run/spm.sock`:
 | `init` | `handle_init` |
 | `group` | `handle_group` |
 | `fsck` | `handle_fsck` |
-| `sync` | `handle_sync` |
+| `sync` | Local CLI discovery; former daemon import endpoint is retired |
 | `sandbox-list` | `handle_sandbox_list` |
 | `sandbox-run` | `handle_sandbox_run` |
 | `install-local` | `handle_install_local` |
@@ -582,16 +584,11 @@ Generates bash/zsh/fish completion scripts via `clap_complete`.
 
 ## 13. Backend Management — `src/backend/mod.rs` (~160 lines)
 
-### Backend Resolution Order
-```
-resolve("dnf"):
-  1. /var/lib/spm/store/backend/dnf/bin/dnf    ← managed copy
-  2. /usr/libexec/spm/backend/dnf               ← bundled with SPM
-  3. /dev/null/spm-backend-missing              ← fail cleanly (never system PATH)
-```
+### Retired backend interface
 
-- `check_missing()`: detects which backends are required; displays warning once per process via `OnceLock`
-- `download_backend()`: downloads backend binary from URL
+External package-engine execution is disabled. Repository metadata, dependency
+selection, archive parsing and authentication use native code. Historical backend
+paths are compatibility artifacts, not an active fallback or installation step.
 
 ---
 
@@ -680,5 +677,5 @@ On error:
 /usr/libexec/spm/backend/
 ├── dpkg                             # Bundled dpkg backend
 ├── rpm                              # Bundled rpm backend
-└── dnf                              # Bundled dnf backend
+└── (retired compatibility paths; no bundled package engine)
 ```

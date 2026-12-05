@@ -1,4 +1,4 @@
-.TH SPM 8 "June 2026" "spm 0.1.3" "System Manager's Manual"
+.TH SPM 8 "December 2026" "spm 0.4.0" "System Manager's Manual"
 .SH NAME
 spm \- Samad Package Manager, a universal Linux package manager
 .SH SYNOPSIS
@@ -14,34 +14,23 @@ cryptographic signing, and a privilege-separated daemon.
 The \fBspmd\fR daemon automatically refreshes repository metadata
 (configurable via \fBspm config set auto_update_interval <seconds>\fR).
 .P
-SPM can operate in three modes:
-.IP \fBParasite mode\fR (default)
-Leverages apt/dnf as managed backends for foreign packages.
-.IP \fBSmart mode\fR (\fB\-\-smart\fR)
-Isolates libraries via RPATH/store for cross-distro compatibility.
-.IP \fBSandbox mode\fR (\fB\-\-sandbox\fR)
-Full namespace isolation (PID, mount, network, UTS) with read-only root.
-.SS Backend Architecture
-SPM is the \fIsole package manager\fR visible to the user.  The underlying
-system package managers (dnf, apt, rpm, dpkg) are never called directly.
-Instead, SPM manages them as backend binaries stored in:
+.B Your System. Your Packages. Your Freedom.
 .P
-.nf
-  /var/lib/spm/store/backend/{name}/bin/{name}
-.fi
+SPM parses authenticated repository metadata and DEB, RPM and SAM archives
+natively. It does not invoke apt-get, dnf, rpm or dpkg as package engines.
 .P
-When a backend is resolved, SPM checks in order:
-.IP 1. 3
-Store-managed copy (\fB/var/lib/spm/store/backend/\fR)
-.IP 2. 3
-Bundled copy shipped with spm (\fB/usr/libexec/spm/backend/\fR)
+Ordinary system repository installation prepares an application environment.
+Verified compatible host libraries and immutable private libraries are selected
+independently of application permissions. Managed roots resolve absolute links
+across package objects without permitting writes to host or shared payload files.
 .P
-The system \fBPATH\fR is never consulted.  This means removing dnf or
-apt from the system does not affect SPM's ability to use them.
+Supported native initialization is tracked. Unsupported scripts, MIME rules,
+foreign runtimes and host policy integration block explicitly. Chromium namespace
+requirements are checked at runtime; SUID and AppArmor changes are not automatic.
 .P
-If backends are missing, SPM displays a warning at the start of every
-command.  Run \fBspm init \-\-fix-backend\fR to restore them from the
-bundled directory.
+System commands and desktop/MIME files use owned publication and journals.
+Personal application environment activation remains unavailable. Legacy explicit
+sandbox/smart options are separate from the system environment planner.
 .P
 The \fBspmd\fR daemon can be installed as a systemd service with
 \fBspm init \-\-install-daemon\fR.  This ensures the daemon starts
@@ -51,13 +40,19 @@ at boot and survives terminal session termination.
 .TP
 .BR install ", " i
 Install packages from repositories or local files.
+Use \fB\-\-no-refresh\fR to retain authenticated cached metadata without
+metadata downloads; package archive downloads remain allowed. Missing or expired
+cache requires an explicit update.
 Supports \fB\-\-sandbox\fR, \fB\-\-smart\fR, \fB\-\-replace\fR, \fB\-y\fR.
 .TP
 .BR remove ", " r
-Remove installed packages.  Preserves conffiles.
+Display a removal preview and require confirmation (default No).
+Use \fB\-y\fR for explicit non-interactive approval. Preserves conffiles.
 .TP
 .BR purge ", " p
-Remove packages along with their configuration and conffiles.
+Display a purge preview and require confirmation (default No), or explicit
+\fB\-y\fR. Remove eligible recorded configuration files; preserve changed files
+and retained application-environment user data.
 .TP
 .BR autoremove
 Remove orphaned packages (no other package depends on them).
@@ -87,22 +82,22 @@ Show detailed information about an installed package.
 List files owned by an installed package.
 .TP
 .BR depends ", " deps
-Show direct dependencies of a package (queries SPM DB first, falls back to apt-cache/dnf).
+Show dependencies using SPM metadata and authenticated repository catalogs.
 .TP
 .BR rdepends ", " rdeps
 Show packages that depend on the given package.
 .TP
 .BR search\-file
 Find which installed package owns a given file path.
-Queries SPM DB file index first, falls back to dpkg -S / rpm -qf.
+Query the SPM file index and supported authenticated file metadata.
 .SS System Commands
 .TP
 .BR init
-Initialize SPM directory structure, database, and backends.
+Initialize SPM directories and database.
 See \fBspm\-init\fR(8).
 .TP
 .BR sync
-Synchronize the SPM database with system package state (dpkg/rpm).
+Discover external applications by observing desktop entries and executable paths; do not adopt package ownership.
 See \fBspm\-sync\fR(8).
 .TP
 .BR fsck
@@ -154,6 +149,29 @@ Show help information.
 .TP
 \fB\-\-version\fR
 Show version information.
+.SH LOCAL ARCHIVE AND SCRIPT EXCEPTIONS
+.TP
+\fBinstall ./application.deb \-\-allow-unsigned-local\fR
+Accept a missing local DEB/RPM signature after typed confirmation bound to its
+SHA-256. Existing invalid signatures still fail. This does not authorize scripts.
+.TP
+\fBscripts inspect REQUEST_ID\fR
+Inspect an exact private compatibility request and retained attempt state.
+.TP
+\fBscripts authorize REQUEST_ID \-\-allow-unsupported-script\fR
+Authorize one isolated fresh-DEB script attempt by typing the complete request ID.
+Does not activate the application or grant host execution. Failure never falls
+back to host execution. General upgrade/removal/RPM adapters are unsupported.
+.TP
+\fBscripts cancel REQUEST_ID\fR / \fBscripts renew REQUEST_ID\fR
+Cancel the exact running worker or create a fresh pending request after failure.
+Consumed attempts are never automatically replayed.
+.TP
+\fBinstall ./application.deb \-\-system \-\-allow-host-script \-\-acknowledge-system-risk\fR
+Explicit fresh-local-DEB exception for uncontained host-root scripts. Requires a
+separate typed warning; scripts can destroy data or expose credentials and cannot
+be reliably rolled back. Pre-Depends is unsupported. Authentication is independent.
+The yes option never supplies exception consent.
 .SH ENVIRONMENT
 .TP
 \fBSPM_ROOT\fR
@@ -161,7 +179,7 @@ Override the root directory for all SPM paths.  Enables isolated
 E2E testing and chroot usage without sudo.
 .TP
 \fBSPM_UNSAFE=1\fR
-Allow installation of packages with unknown or missing signatures.
+Legacy SAM authentication setting. Does not waive local DEB/RPM signatures.
 .TP
 \fBSPM_BIN\fR
 Override the spm binary path for integration tests.
@@ -182,11 +200,8 @@ Package metadata SQLite database.
 \fB/var/lib/spm/store/\fR
 Nix-style content-addressed package store (sharded by hash).
 .TP
-\fB/var/lib/spm/store/backend/\fR
-Managed backend binaries (dnf, apt, rpm, dpkg, etc.).
-.TP
-\fB/usr/libexec/spm/backend/\fR
-Bundled backend binaries shipped with the spm package.
+\fB/var/lib/spm/environments/\fR
+Application descriptors, immutable generations and integration ownership records.
 .TP
 \fB/var/lib/spm/packages/\fR
 Extracted package data per installed package.

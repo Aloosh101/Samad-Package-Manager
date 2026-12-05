@@ -1,12 +1,17 @@
 [package]
 name = "spm"
-version = "0.3.5"
+version = "0.4.0"
 edition = "2021"
+rust-version = "1.92"
 description = "Samad Package Manager - A universal Linux package manager"
 authors = ["astech team <astech.iq@gmail.com>"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Aloosh101/Samad-Package-Manager"
 autobins = false
+
+[[bin]]
+name = "spm-script-worker"
+path = "src/bin/spm-script-worker.rs"
 
 [[bin]]
 name = "spm"
@@ -57,6 +62,9 @@ caps = "0.4"
 sequoia-openpgp = { version = "2", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"] }
 goblin = "0.9"
 scroll = "0.12"
+rpm = { version = "0.30.2", default-features = false, features = ["payload"] }
+zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"] }
+conch-parser = "=0.1.1"
 
 [dependencies.ed25519-dalek]
 version = "2"
@@ -74,3 +82,11 @@ version = "0.22"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+
+[[bin]]
+name = "spm-sandbox-worker"
+path = "src/bin/spm-sandbox-worker.rs"
+
+[[bin]]
+name = "spm-runtime-worker"
+path = "src/bin/spm-runtime-worker.rs"

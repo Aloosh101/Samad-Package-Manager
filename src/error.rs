@@ -47,6 +47,9 @@ pub enum SpmError {
     #[error("Sandbox error: {0}")]
     Sandbox(String),
 
+    #[error("Unsupported runtime requirement: {0}")]
+    RuntimeRequirement(String),
+
     #[error("Configuration error: {0}")]
     Config(String),
 

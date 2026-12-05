@@ -1,0 +1,8 @@
+# Explicit x86_64 example; verify release/architecture before enabling.
+source = "deb"
+enabled = false
+priority = 90
+codename = "noble"
+components = ["main", "universe", "multiverse", "restricted"]
+mirrors = ["https://archive.ubuntu.com/ubuntu"]
+key_fingerprints = ["F6ECB3762474EDA9D21B7022871920D1991BC93C"]

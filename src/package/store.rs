@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config::paths;
 use crate::error::{SpmError, SpmResult};
-use crate::integration;
 use crate::types::PackageFormat;
 
 /// Map a PackageFormat to its store origin subdirectory name.
@@ -91,13 +90,41 @@ pub fn copy_to_store_with_origin(src_dir: &Path, hash: &str, origin: &str) -> Sp
     } else {
         store_package_dir_for_origin(hash, origin)
     };
-    if dest.exists() {
+    if fs::symlink_metadata(&dest).is_ok() {
+        if !fs::symlink_metadata(&dest)?.is_dir() || crate::util::hash::hash_dir(&dest)? != hash {
+            return Err(SpmError::other(
+                "Existing immutable store content does not match its hash",
+            ));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
         return Ok(dest);
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| SpmError::other("Invalid store path"))?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".spm-store-")
+        .tempdir_in(parent)?;
+    crate::cache::copy_dir_all(src_dir, stage.path())?;
+    // tempfile directories start at 0700; installed application objects must be
+    // traversable by their ordinary-user launchers after publication.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755))?;
+
+    if crate::util::hash::hash_dir(stage.path())? != hash {
+        return Err(SpmError::other("Store copy differs from approved payload"));
     }
-    crate::cache::copy_dir_all(src_dir, &dest)?;
+    for entry in walkdir::WalkDir::new(stage.path()).contents_first(true) {
+        let entry = entry?;
+        if !entry.file_type().is_symlink() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    // Serialize publication under the SPM write lock; no partial final directory.
+    fs::rename(stage.path(), &dest)?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(dest)
 }
 
@@ -106,6 +133,12 @@ pub fn remove_store(hash: &str) -> SpmResult<()> {
 }
 
 pub fn remove_store_with_origin(hash: &str, origin: &str) -> SpmResult<()> {
+    if crate::package::environment::references::references_object(hash)? {
+        return Err(SpmError::other(
+            "Store object is retained by an application environment",
+        ));
+    }
+
     let dir = if origin.is_empty() {
         store_package_dir(hash)
     } else {
@@ -130,37 +163,86 @@ fn remove_empty_parent(path: &Path) {
 pub struct SymlinkRecord {
     pub fhs_path: PathBuf,
     pub store_path: PathBuf,
+    pub previous_target: Option<PathBuf>,
+    pub journal_id: Option<String>,
 }
 
-pub fn create_fhs_symlinks(store_path: &Path) -> SpmResult<Vec<SymlinkRecord>> {
-    let mut records = Vec::new();
-    for entry in walkdir::WalkDir::new(store_path).min_depth(1) {
-        let entry = entry?;
-        let relative = entry.path().strip_prefix(store_path)
-            .map_err(|_| SpmError::other("Failed to compute relative path"))?;
-        sanitize_relative(relative)?;
-        if relative.components().count() == 0 {
-            continue;
-        }
-        let fhs_target = Path::new("/").join(relative);
+/// Move a destination to a private recovery name before inspecting it. A foreign
+/// replacement racing preflight is restored exclusively, never unlinked.
+fn capture_link(path: &Path, expected: &Path) -> SpmResult<Option<tempfile::TempPath>> {
+    let held = tempfile::Builder::new()
+        .prefix(".spm-handoff-")
+        .tempfile_in(path.parent().unwrap_or(Path::new("/")))?
+        .into_temp_path();
+    match fs::rename(path, &held) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    if fs::read_link(&held).ok().as_deref() == Some(expected) {
+        return Ok(Some(held));
+    }
+    restore_captured(held, path)?;
+    Err(SpmError::other(format!(
+        "Destination ownership changed: {}",
+        path.display()
+    )))
+}
 
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&fhs_target)?;
-        } else {
-            if let Some(parent) = fhs_target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if fhs_target.exists() || fhs_target.is_symlink() {
-                let _ = fs::remove_file(&fhs_target);
-            }
-            unix_fs::symlink(entry.path(), &fhs_target)?;
-            records.push(SymlinkRecord {
-                fhs_path: fhs_target,
-                store_path: entry.path().to_path_buf(),
-            });
+fn restore_captured(held: tempfile::TempPath, path: &Path) -> SpmResult<()> {
+    // Same-directory hard link creation is exclusive and does not follow a symlink.
+    // Never rename over a concurrently created destination.
+    if let Err(error) = fs::hard_link(&held, path) {
+        let recovery = held.keep().map_err(|e| SpmError::other(e.to_string()))?;
+        return Err(SpmError::other(format!(
+            "Cannot restore {}: {error}. Preserved original at {}",
+            path.display(),
+            recovery.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Restore only this deployment's links; preserve concurrent foreign changes.
+pub(crate) fn undo_symlinks(records: &[SymlinkRecord]) {
+    let ids: std::collections::HashSet<_> = records
+        .iter()
+        .filter_map(|record| record.journal_id.as_ref())
+        .collect();
+    for id in ids {
+        let result = super::journal::load(&paths::db_base().join("journal"), id)
+            .and_then(|mut journal| journal.rollback());
+        if let Err(error) = result {
+            tracing::error!("Filesystem rollback requires repair: {error}");
         }
     }
-    Ok(records)
+    for record in records
+        .iter()
+        .rev()
+        .filter(|record| record.journal_id.is_none())
+    {
+        if fs::read_link(&record.fhs_path).ok().as_ref() != Some(&record.store_path) {
+            continue;
+        }
+        match capture_link(&record.fhs_path, &record.store_path) {
+            Ok(Some(_held)) => {
+                if let Some(previous) = &record.previous_target {
+                    if let Err(e) = unix_fs::symlink(previous, &record.fhs_path) {
+                        tracing::error!("Cannot restore {}: {e}", record.fhs_path.display());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!("Rollback preserved changed destination: {e}"),
+        }
+    }
+}
+
+pub fn create_fhs_symlinks(
+    store_path: &Path,
+    conn: &rusqlite::Connection,
+) -> SpmResult<Vec<SymlinkRecord>> {
+    deploy_links(store_path, false, &std::collections::BTreeMap::new(), conn)
 }
 
 pub fn is_library_file(path: &Path) -> bool {
@@ -172,37 +254,198 @@ pub fn is_library_file(path: &Path) -> bool {
     path_str.contains("/lib/") || path_str.contains("/lib64/")
 }
 
-pub fn create_fhs_symlinks_smart(store_path: &Path) -> SpmResult<Vec<SymlinkRecord>> {
-    let mut records = Vec::new();
-    for entry in walkdir::WalkDir::new(store_path).min_depth(1) {
-        let entry = entry?;
-        let relative = entry.path().strip_prefix(store_path)
-            .map_err(|_| SpmError::other("Failed to compute relative path"))?;
-        sanitize_relative(relative)?;
-        if relative.components().count() == 0 {
+pub fn create_fhs_symlinks_smart(
+    store_path: &Path,
+    conn: &rusqlite::Connection,
+) -> SpmResult<Vec<SymlinkRecord>> {
+    deploy_links(store_path, true, &std::collections::BTreeMap::new(), conn)
+}
+
+fn recorded_spm_target(
+    target: &Path,
+    original: &Path,
+    conn: &rusqlite::Connection,
+) -> SpmResult<bool> {
+    let logical = match std::env::var("SPM_ROOT") {
+        Ok(root) if !root.is_empty() => Path::new("/").join(
+            target
+                .strip_prefix(root)
+                .map_err(|_| SpmError::other("Destination escapes SPM_ROOT"))?,
+        ),
+        _ => target.to_path_buf(),
+    };
+    let owners = crate::db::get_packages_for_file(conn, &logical.to_string_lossy())?;
+    for package in crate::db::list_installed_packages(conn)? {
+        if !owners.contains(&package.name)
+            || !matches!(package.origin, crate::types::InstallOrigin::Spm)
+        {
             continue;
         }
-        let fhs_target = Path::new("/").join(relative);
+        if let Some(hash) = package.store_hash {
+            let expected = store_package_dir_for_origin(&hash, origin_from_format(&package.format))
+                .join(
+                    logical
+                        .strip_prefix("/")
+                        .map_err(|_| SpmError::other("Invalid FHS destination"))?,
+                );
+            if expected.canonicalize().ok().as_deref() == Some(original) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
+fn previous_spm_link(target: &Path, conn: &rusqlite::Connection) -> SpmResult<Option<PathBuf>> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                let link = fs::read_link(target)?;
+                let absolute = if link.is_absolute() {
+                    link.clone()
+                } else {
+                    target.parent().unwrap_or(Path::new("/")).join(&link)
+                };
+                if let Some(original) = super::runtime::managed_wrapper_target(&absolute)? {
+                    if recorded_spm_target(target, &original, conn)? {
+                        return Ok(Some(link));
+                    }
+                }
+                // Reject traversal and require a real store destination, not just a textual prefix.
+                if !absolute.components().any(|c| c == Component::ParentDir) {
+                    if let (Ok(resolved), Ok(root)) =
+                        (absolute.canonicalize(), store_dir().canonicalize())
+                    {
+                        if resolved.starts_with(root)
+                            && recorded_spm_target(target, &resolved, conn)?
+                        {
+                            return Ok(Some(link));
+                        }
+                    }
+                }
+            }
+            Err(SpmError::other(format!(
+                "Refusing to replace non-SPM file '{}'. Use an isolated install or an explicit ownership handoff; --replace does not override foreign ownership.", target.display()
+            )))
+        }
+    }
+}
+
+pub(crate) fn create_fhs_symlinks_with_wrappers(
+    store_path: &Path,
+    smart: bool,
+    wrappers: &std::collections::BTreeMap<PathBuf, PathBuf>,
+    conn: &rusqlite::Connection,
+) -> SpmResult<Vec<SymlinkRecord>> {
+    deploy_links(store_path, smart, wrappers, conn)
+}
+
+fn check_destination_ancestors(path: &Path) -> SpmResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = paths::maybe_root(PathBuf::from("/"));
+    let canonical_root = root.canonicalize()?;
+    for ancestor in path.ancestors().skip(1) {
+        if !ancestor.starts_with(&root) {
+            return Err(SpmError::other("Destination escapes configured root"));
+        }
+        match fs::metadata(ancestor) {
+            Ok(metadata) => {
+                if !metadata.is_dir()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o022 != 0
+                    || !ancestor.canonicalize()?.starts_with(&canonical_root)
+                {
+                    return Err(SpmError::other(format!(
+                        "Unsafe destination ancestor: {}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn deploy_links(
+    store_path: &Path,
+    smart: bool,
+    wrappers: &std::collections::BTreeMap<PathBuf, PathBuf>,
+    conn: &rusqlite::Connection,
+) -> SpmResult<Vec<SymlinkRecord>> {
+    let mut directories = Vec::new();
+    let mut pending = Vec::new();
+    // Validate the complete destination set before publishing the first link.
+    for entry in walkdir::WalkDir::new(store_path).min_depth(1) {
+        let entry = entry?;
+        let relative = entry
+            .path()
+            .strip_prefix(store_path)
+            .map_err(|_| SpmError::other("Invalid store path"))?;
+        sanitize_relative(relative)?;
+        let target = paths::maybe_root(Path::new("/").join(relative));
+        check_destination_ancestors(&target)?;
         if entry.file_type().is_dir() {
-            fs::create_dir_all(&fhs_target)?;
-        } else if is_library_file(entry.path()) {
-            continue;
-        } else {
-            if let Some(parent) = fhs_target.parent() {
-                fs::create_dir_all(parent)?;
+            if (target.exists() || target.is_symlink()) && !target.is_dir() {
+                return Err(SpmError::other(format!(
+                    "Destination is not a directory: {}",
+                    target.display()
+                )));
             }
-            if fhs_target.exists() || fhs_target.is_symlink() {
-                let _ = fs::remove_file(&fhs_target);
-            }
-            unix_fs::symlink(entry.path(), &fhs_target)?;
-            records.push(SymlinkRecord {
-                fhs_path: fhs_target,
-                store_path: entry.path().to_path_buf(),
+            directories.push(target);
+        } else if !smart || !is_library_file(entry.path()) {
+            let previous_target = previous_spm_link(&target, conn)?;
+            pending.push(SymlinkRecord {
+                fhs_path: target,
+                store_path: wrappers
+                    .get(entry.path())
+                    .cloned()
+                    .unwrap_or_else(|| entry.path().to_path_buf()),
+                previous_target,
+                journal_id: None,
             });
         }
     }
-    Ok(records)
+    let mut journal = super::journal::FsJournal::begin(&paths::db_base().join("journal"))?;
+    let mut deployed = Vec::new();
+    for directory in directories {
+        if !directory.exists() {
+            journal.capture_path(&directory)?;
+            fs::create_dir_all(&directory)?;
+            journal.record_created(&directory)?;
+        }
+    }
+    for mut record in pending {
+        check_destination_ancestors(&record.fhs_path)?;
+        if previous_spm_link(&record.fhs_path, conn)? != record.previous_target {
+            return Err(SpmError::other(
+                "Destination ownership changed during deployment",
+            ));
+        }
+        journal.prepare_link(&record.fhs_path, &record.store_path)?;
+        let captured = journal.captured_path(&record.fhs_path);
+        if captured.map(fs::read_link).transpose()?.as_ref() != record.previous_target.as_ref() {
+            return Err(SpmError::other(
+                "Destination changed at publication boundary",
+            ));
+        }
+        unix_fs::symlink(&record.store_path, &record.fhs_path)?;
+        journal.record_created(&record.fhs_path)?;
+        record.journal_id = Some(journal.id().to_string());
+        deployed.push(record);
+    }
+    if deployed.is_empty() {
+        journal.commit()?;
+    } else {
+        journal.detach();
+    }
+    Ok(deployed)
 }
 
 pub fn find_elf_files(dir: &Path) -> Vec<PathBuf> {
@@ -217,7 +460,13 @@ pub fn find_elf_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn find_lib_dirs(store_path: &Path) -> Vec<PathBuf> {
-    let candidates = ["usr/lib", "usr/lib64", "lib", "lib64", "usr/lib/x86_64-linux-gnu"];
+    let candidates = [
+        "usr/lib",
+        "usr/lib64",
+        "lib",
+        "lib64",
+        "usr/lib/x86_64-linux-gnu",
+    ];
     candidates
         .iter()
         .map(|d| store_path.join(d))
@@ -225,39 +474,9 @@ pub fn find_lib_dirs(store_path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn set_rpath_on_elfs(
-    pkg_store_path: &Path,
-    dep_store_dirs: &[PathBuf],
-) -> SpmResult<()> {
-    let elfs = find_elf_files(pkg_store_path);
-    if elfs.is_empty() {
-        return Ok(());
-    }
-
-    let mut lib_paths: Vec<PathBuf> = find_lib_dirs(pkg_store_path);
-    for dep_dir in dep_store_dirs {
-        lib_paths.extend(find_lib_dirs(dep_dir));
-    }
-    if lib_paths.is_empty() {
-        return Ok(());
-    }
-
-    let rpath_val: String = lib_paths
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(":");
-
-    if rpath_val.is_empty() {
-        return Ok(());
-    }
-
-    for elf in &elfs {
-        if let Err(e) = integration::elf::set_rpath(elf, &rpath_val) {
-            tracing::warn!("Failed to set RPATH for {}: {e}", elf.display());
-        }
-    }
-
+/// Store objects are immutable; dynamic dependency setup uses per-process loader paths.
+pub fn set_rpath_on_elfs(pkg_store_path: &Path, dep_store_dirs: &[PathBuf]) -> SpmResult<()> {
+    super::runtime::prepare_wrappers(pkg_store_path, dep_store_dirs)?;
     Ok(())
 }
 
@@ -274,13 +493,20 @@ pub fn gc_store(conn: &rusqlite::Connection, hash: &str) -> SpmResult<bool> {
     gc_store_with_origin(conn, hash, "")
 }
 
-pub fn gc_store_with_origin(conn: &rusqlite::Connection, hash: &str, origin: &str) -> SpmResult<bool> {
+pub fn gc_store_with_origin(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    origin: &str,
+) -> SpmResult<bool> {
     let store_path = if origin.is_empty() {
         store_package_dir(hash)
     } else {
         store_package_dir_for_origin(hash, origin)
     };
     if !store_path.exists() {
+        return Ok(false);
+    }
+    if crate::package::environment::references::references_object(hash)? {
         return Ok(false);
     }
     let refs = count_store_references(conn, hash)?;
@@ -303,6 +529,74 @@ pub fn gc_store_with_origin(conn: &rusqlite::Connection, hash: &str, origin: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_preserves_a_foreign_file_that_replaced_the_expected_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("program");
+        fs::write(&target, b"foreign transaction").unwrap();
+        assert!(capture_link(&target, Path::new("old-store-entry")).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"foreign transaction");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_restore_keeps_both_concurrent_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("program");
+        let held = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        fs::write(&held, b"captured original").unwrap();
+        let recovery = held.to_path_buf();
+        fs::write(&target, b"concurrent replacement").unwrap();
+        assert!(restore_captured(held, &target).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"concurrent replacement");
+        assert_eq!(fs::read(recovery).unwrap(), b"captured original");
+    }
+
+    #[test]
+    fn foreign_file_is_preserved_before_any_links_are_created() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let foreign = target.path().join("z-foreign");
+        let fresh = target.path().join("a-fresh");
+        fs::write(&foreign, b"primary manager owns this").unwrap();
+        let staged = source.path().join(target.path().strip_prefix("/").unwrap());
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("a-fresh"), b"new").unwrap();
+        fs::write(staged.join("z-foreign"), b"replacement").unwrap();
+        assert!(create_fhs_symlinks(
+            source.path(),
+            &rusqlite::Connection::open_in_memory().unwrap()
+        )
+        .is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"primary manager owns this");
+        assert!(
+            !fresh.exists(),
+            "preflight must cover the entire destination set"
+        );
+    }
+
+    #[test]
+    fn foreign_symlink_is_preserved_in_smart_mode() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let foreign = target.path().join("foreign");
+        unix_fs::symlink("missing-primary-file", &foreign).unwrap();
+        let staged = source.path().join(target.path().strip_prefix("/").unwrap());
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("foreign"), b"replacement").unwrap();
+        assert!(create_fhs_symlinks_smart(
+            source.path(),
+            &rusqlite::Connection::open_in_memory().unwrap()
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_link(foreign).unwrap(),
+            Path::new("missing-primary-file")
+        );
+    }
 
     #[test]
     fn test_sanitize_relative_ok() {
@@ -389,7 +683,11 @@ mod tests {
         let store_base = std::env::temp_dir().join("spm-test-remove-store");
         let _ = fs::remove_dir_all(&store_base);
         fs::create_dir_all(store_base.join("aa").join("aabbcc")).unwrap();
-        fs::write(store_base.join("aa").join("aabbcc").join("test.txt"), b"data").unwrap();
+        fs::write(
+            store_base.join("aa").join("aabbcc").join("test.txt"),
+            b"data",
+        )
+        .unwrap();
 
         let store_path = store_base.join("aa").join("aabbcc");
         assert!(store_path.exists());
@@ -412,7 +710,11 @@ mod tests {
 
         // Create mock store files
         fs::create_dir_all(store_path.join("usr").join("bin")).unwrap();
-        fs::write(store_path.join("usr").join("bin").join("hello"), b"#!/bin/sh\necho hi").unwrap();
+        fs::write(
+            store_path.join("usr").join("bin").join("hello"),
+            b"#!/bin/sh\necho hi",
+        )
+        .unwrap();
         fs::create_dir_all(store_path.join("etc")).unwrap();
         fs::write(store_path.join("etc").join("hello.conf"), b"config").unwrap();
 
@@ -421,7 +723,9 @@ mod tests {
         for entry in walkdir::WalkDir::new(&store_path).min_depth(1) {
             let entry = entry.unwrap();
             let relative = entry.path().strip_prefix(&store_path).unwrap();
-            if relative.components().count() == 0 { continue; }
+            if relative.components().count() == 0 {
+                continue;
+            }
             let fhs_target = fhs_root.join(relative);
             if entry.file_type().is_dir() {
                 fs::create_dir_all(&fhs_target).unwrap();

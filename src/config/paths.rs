@@ -9,13 +9,11 @@ use crate::types::SpmConfig;
 static CONFIG: OnceLock<SpmConfig> = OnceLock::new();
 
 fn config() -> &'static SpmConfig {
-    CONFIG.get_or_init(|| {
-        match SpmConfig::load() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("Failed to load config: {e}. Using defaults.");
-                SpmConfig::default()
-            }
+    CONFIG.get_or_init(|| match SpmConfig::load() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Failed to load config: {e}. Using defaults.");
+            SpmConfig::default()
         }
     })
 }
@@ -23,19 +21,33 @@ fn config() -> &'static SpmConfig {
 /// If the `SPM_ROOT` environment variable is set, prepend it to the given
 /// path.  This lets callers redirect all SPM paths into an isolated
 /// directory tree for E2E testing without sudo.
-fn maybe_root(path: PathBuf) -> PathBuf {
+pub(crate) fn maybe_root(path: PathBuf) -> PathBuf {
     match std::env::var("SPM_ROOT") {
-        Ok(root) if !root.is_empty() => PathBuf::from(root).join(path.strip_prefix("/").unwrap_or(&path)),
+        Ok(root) if !root.is_empty() => {
+            PathBuf::from(root).join(path.strip_prefix("/").unwrap_or(&path))
+        }
         _ => path,
     }
 }
 
 pub fn db_base() -> PathBuf {
-    maybe_root(config().db_path.as_deref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/spm")))
+    maybe_root(
+        config()
+            .db_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/spm")),
+    )
 }
 
 fn cache_base() -> PathBuf {
-    maybe_root(config().cache_path.as_deref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/cache/spm")))
+    maybe_root(
+        config()
+            .cache_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/cache/spm")),
+    )
 }
 
 pub fn metadata_db() -> PathBuf {
@@ -47,7 +59,13 @@ pub fn packages_dir() -> PathBuf {
 }
 
 pub fn sandboxes_dir() -> PathBuf {
-    maybe_root(config().sandbox_path.as_deref().map(PathBuf::from).unwrap_or_else(|| db_base().join("sandboxes")))
+    maybe_root(
+        config()
+            .sandbox_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| db_base().join("sandboxes")),
+    )
 }
 
 pub fn archives_dir() -> PathBuf {
@@ -74,7 +92,12 @@ pub fn user_config_file() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         maybe_root(PathBuf::from(dir).join("spm").join("spm.conf"))
     } else if let Ok(home) = std::env::var("HOME") {
-        maybe_root(PathBuf::from(home).join(".config").join("spm").join("spm.conf"))
+        maybe_root(
+            PathBuf::from(home)
+                .join(".config")
+                .join("spm")
+                .join("spm.conf"),
+        )
     } else {
         maybe_root(PathBuf::from("/etc/spm/spm.conf"))
     }
@@ -106,6 +129,7 @@ pub fn triggers_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    static XDG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     #[test]
@@ -146,6 +170,7 @@ mod tests {
 
     #[test]
     fn test_user_config_file_respects_xdg() {
+        let _guard = XDG_TEST_LOCK.lock().unwrap();
         let prev = std::env::var("XDG_CONFIG_HOME").ok();
         std::env::set_var("XDG_CONFIG_HOME", "/custom/xdg");
         let path = user_config_file();
@@ -158,6 +183,7 @@ mod tests {
 
     #[test]
     fn test_user_config_file_falls_back_to_home() {
+        let _guard = XDG_TEST_LOCK.lock().unwrap();
         let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
         let prev_home = std::env::var("HOME").ok();
         std::env::remove_var("XDG_CONFIG_HOME");

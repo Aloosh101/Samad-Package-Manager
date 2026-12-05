@@ -5,9 +5,18 @@
 mod tests {
     #[test]
     fn test_source_to_format() {
-        assert_eq!(super::source_to_format(&super::RepoSource::Deb), super::PackageFormat::Deb);
-        assert_eq!(super::source_to_format(&super::RepoSource::Rpm), super::PackageFormat::Rpm);
-        assert_eq!(super::source_to_format(&super::RepoSource::Native), super::PackageFormat::Sam);
+        assert_eq!(
+            super::source_to_format(&super::RepoSource::Deb),
+            super::PackageFormat::Deb
+        );
+        assert_eq!(
+            super::source_to_format(&super::RepoSource::Rpm),
+            super::PackageFormat::Rpm
+        );
+        assert_eq!(
+            super::source_to_format(&super::RepoSource::Native),
+            super::PackageFormat::Sam
+        );
     }
 }
 
@@ -24,16 +33,41 @@ use crate::verify;
 
 mod conflict;
 mod local;
-mod sandbox;
 mod remove;
-mod user;
+mod sandbox;
 mod upgrade;
+mod user;
 
-pub use remove::{purge_package, remove_package};
-pub use upgrade::{dist_upgrade_packages, upgrade_package};
-pub use self::conflict::{ConflictMediator, PackageManagerDetector, ProcessFreezer, Resolution, StoreManager};
+pub use self::conflict::{
+    ConflictMediator, PackageManagerDetector, ProcessFreezer, Resolution, StoreManager,
+};
 pub use self::local::install_local_package;
+pub use self::local::install_local_package_with_consent;
+pub use self::local::install_local_package_with_consents;
+pub use remove::{purge_package, remove_package, remove_reviewed, removal_preview};
+pub use upgrade::{dist_upgrade_packages, upgrade_package};
 pub use user::{install_for_user, remove_for_user};
+
+pub(crate) fn complete_plan(
+    plan: &mut crate::package::transaction::TransactionPlan,
+    state: &crate::package::transaction::InstallState,
+) {
+    plan.to_remove = state.removed.clone();
+    plan.file_conflicts = state.all_file_conflicts.clone();
+    plan.classified = crate::db::conflict::classify_conflicts(&plan.file_conflicts);
+    for (name, fetched) in &state.library_fetches {
+        if !plan
+            .all_packages
+            .iter()
+            .any(|package| package.name == *name)
+        {
+            let mut package =
+                PackageId::new_v(name, fetched.pkg.format.clone(), &fetched.pkg.version);
+            package.source_repo = fetched.pkg.source_repo.clone();
+            plan.all_packages.push(package);
+        }
+    }
+}
 
 fn ensure_dirs() -> SpmResult<()> {
     let dirs = [
@@ -49,7 +83,14 @@ fn ensure_dirs() -> SpmResult<()> {
     Ok(())
 }
 
-pub fn install_package(name: &str, sandbox: Option<&str>, replace: bool, yes: bool, smart: bool, strategy: VersionStrategy) -> SpmResult<()> {
+pub fn install_package(
+    name: &str,
+    sandbox: Option<&str>,
+    replace: bool,
+    yes: bool,
+    smart: bool,
+    strategy: VersionStrategy,
+) -> SpmResult<()> {
     install_package_smart(name, sandbox, replace, yes, smart, strategy, None)
 }
 
@@ -62,6 +103,11 @@ pub fn install_package_smart(
     strategy: VersionStrategy,
     preferred_format: Option<RepoSource>,
 ) -> SpmResult<()> {
+    if sandbox.is_none()
+        && crate::package::environment::references::descriptor_path(name)?.is_file()
+    {
+        return Err(SpmError::other("This application is managed by a saved environment; use the environment installation plan to update it. Host installation requires explicit migration"));
+    }
     crate::output::section(format!("📦 Installing {}", name));
     ensure_dirs()?;
 
@@ -69,7 +115,8 @@ pub fn install_package_smart(
         return db::with_write_lock(|conn| {
             if paths::sandbox_dir(name).exists() && !replace {
                 return Err(SpmError::other(format!(
-                    "Sandbox '{}' already exists. Use --replace to recreate.", name
+                    "Sandbox '{}' already exists. Use --replace to recreate.",
+                    name
                 )));
             }
             sandbox::install_sandboxed(name, mode, conn, yes)
@@ -93,14 +140,32 @@ pub fn install_package_smart(
         let target_format = source_to_format(&repo_config.source);
         // Auto-enable smart mode for cross-distro installs
         let effective_smart = smart || crate::package::store::is_cross_distro(&target_format);
-        match try_install_from_repo(name, target_format, repo_name, sandbox, replace, yes, effective_smart, strategy, preferred_format.clone()) {
+        match try_install_from_repo(
+            name,
+            target_format,
+            repo_name,
+            sandbox,
+            replace,
+            yes,
+            effective_smart,
+            strategy,
+            preferred_format.clone(),
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let is_fetch_err = matches!(&e, SpmError::Network(_) | SpmError::Io(_) | SpmError::Compression(_));
+                let is_fetch_err = matches!(
+                    &e,
+                    SpmError::Network(_) | SpmError::Io(_) | SpmError::Compression(_)
+                );
                 if is_fetch_err && candidates.len() > 1 {
-                    tracing::warn!("Failed to fetch '{}' from repo '{}': {e}. Trying next repo...", name, repo_name);
+                    tracing::warn!(
+                        "Failed to fetch '{}' from repo '{}': {e}. Trying next repo...",
+                        name,
+                        repo_name
+                    );
                     crate::output::step_warn(format!(
-                        "Failed to fetch from repo '{}'. Trying next available repo...", repo_name
+                        "Failed to fetch from repo '{}'. Trying next available repo...",
+                        repo_name
                     ));
                     last_err = Some(e);
                 } else {
@@ -110,9 +175,9 @@ pub fn install_package_smart(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| SpmError::package_not_found(format!(
-        "Package '{name}' not found in any repository."
-    ))))
+    Err(last_err.unwrap_or_else(|| {
+        SpmError::package_not_found(format!("Package '{name}' not found in any repository."))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,8 +199,15 @@ fn try_install_from_repo(
         crate::output::step_warn(format!("Dependency cycles detected: {:?}", resolved.cycles));
     }
     if !resolved.unresolved.is_empty() {
-        let names: Vec<&str> = resolved.unresolved.iter().map(|p| p.name.as_str()).collect();
-        crate::output::step_warn(format!("Some dependencies could not be resolved: {}", names.join(", ")));
+        let names: Vec<&str> = resolved
+            .unresolved
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        crate::output::step_warn(format!(
+            "Some dependencies could not be resolved: {}",
+            names.join(", ")
+        ));
     }
 
     // Handle metadata conflicts with sandbox suggestion (zypper-style)
@@ -148,7 +220,8 @@ fn try_install_from_repo(
         }
         if sandbox.is_none() && std::io::stdin().is_terminal() && !yes {
             use std::io::Write;
-            eprint!("  {} Install in sandbox instead? {} ",
+            eprint!(
+                "  {} Install in sandbox instead? {} ",
                 crate::output::cyan("?"),
                 crate::output::dim("(yes-f/sd/st, no-n)"),
             );
@@ -156,41 +229,68 @@ fn try_install_from_repo(
             let mut buf = String::new();
             if std::io::stdin().read_line(&mut buf).is_ok() {
                 match buf.trim().to_lowercase().as_str() {
-                    "f" | "full" => return install_package(name, Some("full"), replace, yes, smart, strategy),
-                    "sd" | "standard" => return install_package(name, Some("standard"), replace, yes, smart, strategy),
-                    "st" | "strict" => return install_package(name, Some("strict"), replace, yes, smart, strategy),
-                    "y" | "yes" => return install_package(name, Some("standard"), replace, yes, smart, strategy),
+                    "f" | "full" => {
+                        return install_package(name, Some("full"), replace, yes, smart, strategy)
+                    }
+                    "sd" | "standard" => {
+                        return install_package(
+                            name,
+                            Some("standard"),
+                            replace,
+                            yes,
+                            smart,
+                            strategy,
+                        )
+                    }
+                    "st" | "strict" => {
+                        return install_package(name, Some("strict"), replace, yes, smart, strategy)
+                    }
+                    "y" | "yes" => {
+                        return install_package(
+                            name,
+                            Some("standard"),
+                            replace,
+                            yes,
+                            smart,
+                            strategy,
+                        )
+                    }
                     _ => {}
                 }
             }
         }
     }
 
-    let all_names: Vec<&str> = resolved.topological_order.iter().map(|p| p.name.as_str()).collect();
+    let all_names: Vec<&str> = resolved
+        .topological_order
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
     if !verify::prompt_before_install(&[name], &all_names, yes)? {
-        return Err(SpmError::other(format!("Installation of '{name}' cancelled.")));
+        return Err(SpmError::other(format!(
+            "Installation of '{name}' cancelled."
+        )));
     }
 
     // Phase 0: Build plan (read lock)
-    let plan = db::with_read_lock(|conn| {
+    let mut plan = db::with_read_lock(|conn| {
         let engine = TransactionEngine::new(conn);
         engine.plan_install(name, &resolved)
     })?;
 
     // Phase 1: Display + Approve
-    let has_conflicts = !plan.to_remove.is_empty()
-        || !plan.file_conflicts.is_empty()
-        || {
-            let (c, s, m) = &plan.classified;
-            !c.is_empty() || !s.is_empty() || !m.is_empty()
-        };
+    let has_conflicts = !plan.to_remove.is_empty() || !plan.file_conflicts.is_empty() || {
+        let (c, s, m) = &plan.classified;
+        !c.is_empty() || !s.is_empty() || !m.is_empty()
+    };
 
     TransactionEngine::display_plan_smart(&plan, smart);
 
     // Prompt for sandbox when file conflicts detected (interactive, exceptional)
     if has_conflicts && sandbox.is_none() && std::io::stdin().is_terminal() && !yes {
         use std::io::Write;
-        eprint!("  {} File conflicts detected. Use sandbox? {} ",
+        eprint!(
+            "  {} File conflicts detected. Use sandbox? {} ",
             crate::output::cyan("?"),
             crate::output::dim("(full-f, standard-sd, strict-st, N)"),
         );
@@ -198,9 +298,15 @@ fn try_install_from_repo(
         let mut buf = String::new();
         if std::io::stdin().read_line(&mut buf).is_ok() {
             match buf.trim().to_lowercase().as_str() {
-                "f" | "full" => return install_package(name, Some("full"), replace, yes, smart, strategy),
-                "sd" | "standard" => return install_package(name, Some("standard"), replace, yes, smart, strategy),
-                "st" | "strict" => return install_package(name, Some("strict"), replace, yes, smart, strategy),
+                "f" | "full" => {
+                    return install_package(name, Some("full"), replace, yes, smart, strategy)
+                }
+                "sd" | "standard" => {
+                    return install_package(name, Some("standard"), replace, yes, smart, strategy)
+                }
+                "st" | "strict" => {
+                    return install_package(name, Some("strict"), replace, yes, smart, strategy)
+                }
                 _ => {}
             }
         }
@@ -215,23 +321,37 @@ fn try_install_from_repo(
 
     // Show ELF library dependencies with sizes
     if !state.library_fetches.is_empty() {
-        eprintln!("\n    {} ELF Library Dependencies:", crate::output::bold("📚"));
+        eprintln!(
+            "\n    {} ELF Library Dependencies:",
+            crate::output::bold("📚")
+        );
         for (lib_name, lib_fetched) in &state.library_fetches {
-            let size = crate::package::fetch::scan::dir_size(std::path::Path::new(&lib_fetched.extracted_dir));
+            let size = crate::package::fetch::scan::dir_size(std::path::Path::new(
+                &lib_fetched.extracted_dir,
+            ));
             let size_str = crate::output::fmt_size(size as f64);
-            eprintln!("      {} {} ({:?}) [{}]",
+            eprintln!(
+                "      {} {} ({:?}) [{}]",
                 crate::output::green("+"),
                 crate::output::bold(lib_name),
                 lib_fetched.pkg.format,
                 size_str,
             );
         }
-        eprintln!("    {} Total library packages: {}", crate::output::cyan("≈"), state.library_fetches.len());
+        eprintln!(
+            "    {} Total library packages: {}",
+            crate::output::cyan("≈"),
+            state.library_fetches.len()
+        );
     }
 
     // Final approval (includes library packages now)
+    complete_plan(&mut plan, &state);
+    TransactionEngine::display_plan_smart(&plan, smart);
     if !TransactionEngine::approve_plan(&plan, yes)? {
-        return Err(SpmError::other(format!("Installation of '{name}' cancelled.")));
+        return Err(SpmError::other(format!(
+            "Installation of '{name}' cancelled."
+        )));
     }
 
     // Phase 2: Deploy & Commit (write lock)
@@ -244,18 +364,28 @@ fn try_install_from_repo(
     })
 }
 
-pub fn install_package_from_repo(name: &str, source: RepoSource, replace: bool, yes: bool, smart: bool, strategy: VersionStrategy, preferred_format: Option<RepoSource>) -> SpmResult<()> {
+pub fn install_package_from_repo(
+    name: &str,
+    source: RepoSource,
+    replace: bool,
+    yes: bool,
+    smart: bool,
+    strategy: VersionStrategy,
+    preferred_format: Option<RepoSource>,
+) -> SpmResult<()> {
     crate::output::section(format!("📦 Installing {} from {}", name, source));
     ensure_dirs()?;
 
     let repos_list = repos::load_repos()?;
-    let (repo_name, repo_cfg) = repos_list.iter()
+    let (repo_name, repo_cfg) = repos_list
+        .iter()
         .find(|(_, rc)| rc.source == source)
         .ok_or_else(|| SpmError::config(format!("No {} repository configured", source)))?;
 
     if !repo_has_package(name, repo_name, repo_cfg) {
         return Err(SpmError::package_not_found(format!(
-            "Package '{name}' not found in {} repository", source,
+            "Package '{name}' not found in {} repository",
+            source,
         )));
     }
 
@@ -270,16 +400,29 @@ pub fn install_package_from_repo(name: &str, source: RepoSource, replace: bool, 
         crate::output::step_warn(format!("Dependency cycles detected: {:?}", resolved.cycles));
     }
     if !resolved.unresolved.is_empty() {
-        let names: Vec<&str> = resolved.unresolved.iter().map(|p| p.name.as_str()).collect();
-        crate::output::step_warn(format!("Some dependencies could not be resolved: {}", names.join(", ")));
+        let names: Vec<&str> = resolved
+            .unresolved
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        crate::output::step_warn(format!(
+            "Some dependencies could not be resolved: {}",
+            names.join(", ")
+        ));
     }
 
-    let all_names: Vec<&str> = resolved.topological_order.iter().map(|p| p.name.as_str()).collect();
+    let all_names: Vec<&str> = resolved
+        .topological_order
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
     if !verify::prompt_before_install(&[name], &all_names, yes)? {
-        return Err(SpmError::other(format!("Installation of '{name}' cancelled.")));
+        return Err(SpmError::other(format!(
+            "Installation of '{name}' cancelled."
+        )));
     }
 
-    let plan = db::with_read_lock(|conn| {
+    let mut plan = db::with_read_lock(|conn| {
         let engine = TransactionEngine::new(conn);
         engine.plan_install(name, &resolved)
     })?;
@@ -294,22 +437,36 @@ pub fn install_package_from_repo(name: &str, source: RepoSource, replace: bool, 
 
     // Show ELF library dependencies with sizes
     if !state.library_fetches.is_empty() {
-        eprintln!("\n    {} ELF Library Dependencies:", crate::output::bold("📚"));
+        eprintln!(
+            "\n    {} ELF Library Dependencies:",
+            crate::output::bold("📚")
+        );
         for (lib_name, lib_fetched) in &state.library_fetches {
-            let size = crate::package::fetch::scan::dir_size(std::path::Path::new(&lib_fetched.extracted_dir));
+            let size = crate::package::fetch::scan::dir_size(std::path::Path::new(
+                &lib_fetched.extracted_dir,
+            ));
             let size_str = crate::output::fmt_size(size as f64);
-            eprintln!("      {} {} ({:?}) [{}]",
+            eprintln!(
+                "      {} {} ({:?}) [{}]",
                 crate::output::green("+"),
                 crate::output::bold(lib_name),
                 lib_fetched.pkg.format,
                 size_str,
             );
         }
-        eprintln!("    {} Total library packages: {}", crate::output::cyan("≈"), state.library_fetches.len());
+        eprintln!(
+            "    {} Total library packages: {}",
+            crate::output::cyan("≈"),
+            state.library_fetches.len()
+        );
     }
 
+    complete_plan(&mut plan, &state);
+    TransactionEngine::display_plan_smart(&plan, smart);
     if !TransactionEngine::approve_plan(&plan, yes)? {
-        return Err(SpmError::other(format!("Installation of '{name}' cancelled.")));
+        return Err(SpmError::other(format!(
+            "Installation of '{name}' cancelled."
+        )));
     }
 
     db::with_write_lock(|conn| {
@@ -321,13 +478,13 @@ pub fn install_package_from_repo(name: &str, source: RepoSource, replace: bool, 
     })
 }
 
-
-
 pub(crate) fn repo_has_package(name: &str, repo_name: &str, repo_config: &RepoConfig) -> bool {
     match repo_config.source {
         RepoSource::Deb => {
             // Check cached Packages files (from spm update)
-            let deb_cache = crate::config::paths::repos_cache_dir().join("deb").join(repo_name);
+            let deb_cache = crate::config::paths::repos_cache_dir()
+                .join("deb")
+                .join(repo_name);
             if deb_cache.exists() {
                 if let Ok(entries) = fs::read_dir(&deb_cache) {
                     for entry in entries.flatten() {
@@ -358,7 +515,9 @@ pub(crate) fn repo_has_package(name: &str, repo_name: &str, repo_config: &RepoCo
                 }
             }
             // Also check cached repo-index.json
-            let cache_dir = crate::config::paths::repos_cache_dir().join("rpm").join(repo_name);
+            let cache_dir = crate::config::paths::repos_cache_dir()
+                .join("rpm")
+                .join(repo_name);
             let index_path = cache_dir.join("repo-index.json");
             if let Ok(content) = fs::read_to_string(&index_path) {
                 if let Ok(index) = serde_json::from_str::<crate::types::RepoIndex>(&content) {
@@ -368,7 +527,9 @@ pub(crate) fn repo_has_package(name: &str, repo_name: &str, repo_config: &RepoCo
             false
         }
         RepoSource::Native => {
-            let cache_dir = crate::config::paths::repos_cache_dir().join("native").join(repo_name);
+            let cache_dir = crate::config::paths::repos_cache_dir()
+                .join("native")
+                .join(repo_name);
             let index_path = cache_dir.join("repo-index.json");
             if let Ok(content) = fs::read_to_string(&index_path) {
                 if let Ok(index) = serde_json::from_str::<crate::types::RepoIndex>(&content) {
@@ -407,10 +568,7 @@ pub fn check_pre_install_paths(name: &str, uid: u32) -> Vec<String> {
         use nix::unistd::{Uid, User};
         if let Ok(Some(user)) = User::from_uid(Uid::from_raw(uid)) {
             let home = user.dir.to_string_lossy();
-            let user_paths = [
-                format!("{}/.local/bin", home),
-                format!("{}/bin", home),
-            ];
+            let user_paths = [format!("{}/.local/bin", home), format!("{}/bin", home)];
             for base in &user_paths {
                 let candidate = std::path::Path::new(base).join(name);
                 if candidate.exists() {
@@ -460,7 +618,10 @@ pub(crate) fn generate_plan_json(
         let pid = PackageId::new(name, target_format.clone());
         let resolved = match resolver::resolve_dependencies_preferred(&pid, strategy, None) {
             Ok(r) => r,
-            Err(e) => { last_err = Some(e); continue; }
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
         };
 
         let plan = match db::with_read_lock(|conn| {
@@ -468,7 +629,10 @@ pub(crate) fn generate_plan_json(
             engine.plan_install(name, &resolved)
         }) {
             Ok(p) => p,
-            Err(e) => { last_err = Some(e); continue; }
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
         };
 
         let state = match db::with_read_lock(|conn| {
@@ -476,7 +640,10 @@ pub(crate) fn generate_plan_json(
             engine.fetch_and_resolve_libs(&plan, replace, effective_smart)
         }) {
             Ok(s) => s,
-            Err(e) => { last_err = Some(e); continue; }
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
         };
 
         let mut deps = Vec::new();
@@ -489,9 +656,9 @@ pub(crate) fn generate_plan_json(
 
         let mut lib_deps = Vec::new();
         for (lib_name, lib_fetched) in &state.library_fetches {
-            let size = crate::package::fetch::scan::dir_size(
-                std::path::Path::new(&lib_fetched.extracted_dir),
-            );
+            let size = crate::package::fetch::scan::dir_size(std::path::Path::new(
+                &lib_fetched.extracted_dir,
+            ));
             lib_deps.push(serde_json::json!({
                 "name": lib_name,
                 "format": format!("{:?}", lib_fetched.pkg.format),
@@ -511,9 +678,9 @@ pub(crate) fn generate_plan_json(
         }));
     }
 
-    Err(last_err.unwrap_or_else(|| SpmError::package_not_found(format!(
-        "Package '{name}' not found in any repository."
-    ))))
+    Err(last_err.unwrap_or_else(|| {
+        SpmError::package_not_found(format!("Package '{name}' not found in any repository."))
+    }))
 }
 
 pub fn autoremove_packages(yes: bool) -> SpmResult<()> {
@@ -533,7 +700,8 @@ pub fn autoremove_packages(yes: bool) -> SpmResult<()> {
             if let Ok(manifest) = serde_json::from_str::<Manifest>(manifest_json) {
                 for dep in &manifest.dependencies {
                     if all_names.contains(&dep.name) {
-                        dependents.entry(dep.name.clone())
+                        dependents
+                            .entry(dep.name.clone())
                             .or_default()
                             .push(pkg.name.clone());
                     }
@@ -542,7 +710,8 @@ pub fn autoremove_packages(yes: bool) -> SpmResult<()> {
         }
     }
 
-    let orphans: Vec<String> = installed.iter()
+    let orphans: Vec<String> = installed
+        .iter()
         .filter(|p| {
             let deps = dependents.get(&p.name);
             deps.map(|v| v.is_empty()).unwrap_or(true) && p.name != "spm"
@@ -562,7 +731,8 @@ pub fn autoremove_packages(yes: bool) -> SpmResult<()> {
 
     if !yes {
         use std::io::Write;
-        eprint!("  {} Remove these {} packages? [y/N]: ",
+        eprint!(
+            "  {} Remove these {} packages? [y/N]: ",
             crate::output::cyan("?"),
             orphans.len(),
         );
@@ -589,5 +759,3 @@ pub fn autoremove_packages(yes: bool) -> SpmResult<()> {
     crate::output::step_info(format!("Removed {} orphaned packages.", orphans.len()));
     Ok(())
 }
-
-

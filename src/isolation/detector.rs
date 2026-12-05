@@ -124,9 +124,7 @@ impl PackageManagerDetector {
             if p.exists() {
                 watcher
                     .watch(p, RecursiveMode::Recursive)
-                    .map_err(|e| {
-                        SpmError::other(format!("failed to watch {path_str}: {e}"))
-                    })?;
+                    .map_err(|e| SpmError::other(format!("failed to watch {path_str}: {e}")))?;
                 watched_paths.insert(PathBuf::from(path_str));
             }
         }
@@ -140,7 +138,9 @@ impl PackageManagerDetector {
     }
 
     pub async fn run(&mut self) -> SpmResult<()> {
-        let rx = self.notify_rx.take()
+        let rx = self
+            .notify_rx
+            .take()
             .ok_or_else(|| SpmError::other("detector already running"))?;
 
         let event_tx = self.event_tx.clone();
@@ -170,15 +170,16 @@ impl PackageManagerDetector {
                         for path in event.paths {
                             if let Ok(pid) = find_package_manager_pid() {
                                 if let Ok(mgr) = identify_manager(pid) {
-                                    if mgr != PackageManager::Spm && mgr != PackageManager::Unknown {
-                                        if is_spm_owned(&path).unwrap_or(false) {
-                                            let ev = DetectionEvent::SpmFileTouched {
-                                                path,
-                                                foreign_manager: mgr,
-                                                process_id: pid,
-                                            };
-                                            let _ = event_tx.blocking_send(ev);
-                                        }
+                                    if mgr != PackageManager::Spm
+                                        && mgr != PackageManager::Unknown
+                                        && is_spm_owned(&path).unwrap_or(false)
+                                    {
+                                        let ev = DetectionEvent::SpmFileTouched {
+                                            path,
+                                            foreign_manager: mgr,
+                                            process_id: pid,
+                                        };
+                                        let _ = event_tx.blocking_send(ev);
                                     }
                                 }
                             }
@@ -192,7 +193,12 @@ impl PackageManagerDetector {
         Ok(())
     }
 
-    pub async fn analyze_creation(&self, path: &Path, manager: PackageManager, pid: u32) -> SpmResult<Option<DetectionEvent>> {
+    pub async fn analyze_creation(
+        &self,
+        path: &Path,
+        manager: PackageManager,
+        pid: u32,
+    ) -> SpmResult<Option<DetectionEvent>> {
         if manager == PackageManager::Spm || manager == PackageManager::Unknown {
             return Ok(None);
         }
@@ -213,7 +219,12 @@ impl PackageManagerDetector {
         }))
     }
 
-    pub async fn analyze_modification(&self, path: &Path, manager: PackageManager, pid: u32) -> SpmResult<Option<DetectionEvent>> {
+    pub async fn analyze_modification(
+        &self,
+        path: &Path,
+        manager: PackageManager,
+        pid: u32,
+    ) -> SpmResult<Option<DetectionEvent>> {
         let is_spm = is_spm_owned(path).unwrap_or(false);
         if is_spm && manager != PackageManager::Spm {
             return Ok(Some(DetectionEvent::SpmFileTouched {
@@ -225,7 +236,11 @@ impl PackageManagerDetector {
         Ok(None)
     }
 
-    pub fn get_package_info(&self, _pkg_name: &str, _foreign_mgr: PackageManager) -> SpmResult<ForeignPackageInfo> {
+    pub fn get_package_info(
+        &self,
+        _pkg_name: &str,
+        _foreign_mgr: PackageManager,
+    ) -> SpmResult<ForeignPackageInfo> {
         Ok(ForeignPackageInfo {
             name: _pkg_name.to_string(),
             manager: _foreign_mgr,
@@ -234,7 +249,11 @@ impl PackageManagerDetector {
         })
     }
 
-    pub fn is_package_installed(&self, pkg_name: &str, _foreign_mgr: PackageManager) -> SpmResult<bool> {
+    pub fn is_package_installed(
+        &self,
+        pkg_name: &str,
+        _foreign_mgr: PackageManager,
+    ) -> SpmResult<bool> {
         let conn = crate::db::get_connection()?;
         let pkg = crate::db::packages::get_installed_package(&conn, pkg_name)?;
         Ok(pkg.is_some())
@@ -320,9 +339,18 @@ mod tests {
 
     #[test]
     fn test_package_manager_from_comm_contains_heuristic() {
-        assert_eq!(PackageManager::from_comm("apt-listchanges"), PackageManager::Apt);
-        assert_eq!(PackageManager::from_comm("dpkg-query"), PackageManager::Dpkg);
-        assert_eq!(PackageManager::from_comm("dnf-automatic"), PackageManager::Dnf);
+        assert_eq!(
+            PackageManager::from_comm("apt-listchanges"),
+            PackageManager::Apt
+        );
+        assert_eq!(
+            PackageManager::from_comm("dpkg-query"),
+            PackageManager::Dpkg
+        );
+        assert_eq!(
+            PackageManager::from_comm("dnf-automatic"),
+            PackageManager::Dnf
+        );
     }
 
     #[test]
@@ -347,7 +375,10 @@ mod tests {
 
     #[test]
     fn test_extract_package_name() {
-        assert_eq!(extract_package_name(Path::new("/var/lib/dpkg/info/nginx.list")), "nginx.list");
+        assert_eq!(
+            extract_package_name(Path::new("/var/lib/dpkg/info/nginx.list")),
+            "nginx.list"
+        );
     }
 
     #[test]
@@ -384,6 +415,6 @@ mod tests {
         let result = PackageManagerDetector::new(tx);
         assert!(result.is_ok());
         let detector = result.unwrap();
-        assert!(detector.watched_paths().is_empty() || detector.watched_paths().len() > 0);
+        assert!(detector.watched_paths().is_empty() || !detector.watched_paths().is_empty());
     }
 }

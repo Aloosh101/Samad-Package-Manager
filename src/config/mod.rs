@@ -11,7 +11,9 @@ use crate::types::SpmConfig;
 
 fn load_config_from(path: &std::path::Path) -> Option<SpmConfig> {
     if path.exists() {
-        fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok())
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
     } else {
         None
     }
@@ -24,9 +26,7 @@ fn merge_config(system: SpmConfig, user: SpmConfig) -> SpmConfig {
         sandbox_path: user.sandbox_path.or(system.sandbox_path),
         log_level: user.log_level.or(system.log_level),
         auto_snapshot: user.auto_snapshot.or(system.auto_snapshot),
-        prefer_newest: user.prefer_newest.or(system.prefer_newest),
         auto_update_interval: user.auto_update_interval.or(system.auto_update_interval),
-        preferred_source: user.preferred_source.or(system.preferred_source),
     }
 }
 
@@ -56,27 +56,13 @@ impl SpmConfig {
                     SpmError::config(format!("auto_snapshot must be true or false, got: {}", value))
                 })?);
             }
-            "prefer_newest" => {
-                config.prefer_newest = Some(value.parse().map_err(|_| {
-                    SpmError::config(format!("prefer_newest must be true or false, got: {}", value))
-                })?);
-            }
             "auto_update_interval" => {
                 config.auto_update_interval = Some(value.parse().map_err(|_| {
                     SpmError::config(format!("auto_update_interval must be a number (seconds), got: {}", value))
                 })?);
             }
-            "preferred_source" => {
-                let valid = ["deb", "rpm", "native"];
-                if !valid.contains(&value) {
-                    return Err(SpmError::config(format!(
-                        "preferred_source must be one of: {}, got: {}", valid.join(", "), value
-                    )));
-                }
-                config.preferred_source = Some(value.to_string());
-            }
             _ => return Err(SpmError::config(format!(
-                "Unknown config key: {key}. Valid keys: db_path, cache_path, sandbox_path, log_level, auto_snapshot, prefer_newest, auto_update_interval, preferred_source"
+                "Unknown config key: {key}. Valid keys: db_path, cache_path, sandbox_path, log_level, auto_snapshot, auto_update_interval"
             ))),
         }
 
@@ -158,15 +144,12 @@ auto_snapshot = true
             sandbox_path: Some("/c".into()),
             log_level: Some("warn".into()),
             auto_snapshot: Some(false),
-            prefer_newest: Some(true),
             auto_update_interval: None,
-            preferred_source: Some("apt".into()),
         };
         let toml_str = toml::to_string_pretty(&cfg).unwrap();
         let parsed: SpmConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(parsed.db_path, Some("/a".into()));
         assert_eq!(parsed.auto_snapshot, Some(false));
-        assert_eq!(parsed.preferred_source, Some("apt".into()));
     }
 
     #[test]
@@ -186,9 +169,7 @@ auto_snapshot = true
             sandbox_path: None,
             log_level: Some("debug".into()),
             auto_snapshot: Some(false),
-            prefer_newest: None,
             auto_update_interval: None,
-            preferred_source: Some("dnf".into()),
         };
         let user = SpmConfig {
             db_path: None,
@@ -196,17 +177,13 @@ auto_snapshot = true
             sandbox_path: Some("/user/sbox".into()),
             log_level: None,
             auto_snapshot: Some(true),
-            prefer_newest: Some(true),
             auto_update_interval: Some(3600),
-            preferred_source: None,
         };
         let merged = merge_config(system, user);
-        assert_eq!(merged.db_path, Some("/sys/db".into()));       // system kept
+        assert_eq!(merged.db_path, Some("/sys/db".into())); // system kept
         assert_eq!(merged.cache_path, Some("/user/cache".into())); // user overrides
         assert_eq!(merged.sandbox_path, Some("/user/sbox".into())); // user sets
-        assert_eq!(merged.log_level, Some("debug".into()));        // system kept
-        assert_eq!(merged.auto_snapshot, Some(true));              // user overrides
-        assert_eq!(merged.prefer_newest, Some(true));              // user sets
-        assert_eq!(merged.preferred_source, Some("dnf".into()));    // system kept (user didn't set)
+        assert_eq!(merged.log_level, Some("debug".into())); // system kept
+        assert_eq!(merged.auto_snapshot, Some(true)); // user overrides
     }
 }

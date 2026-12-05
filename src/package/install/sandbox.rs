@@ -14,9 +14,14 @@ use crate::integration;
 use crate::types::*;
 use crate::verify;
 
-pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connection, yes: bool) -> SpmResult<()> {
+pub(super) fn install_sandboxed(
+    name: &str,
+    level: &str,
+    conn: &rusqlite::Connection,
+    yes: bool,
+) -> SpmResult<()> {
     let sandbox_dir = paths::sandbox_dir(name);
-    fs::create_dir_all(&sandbox_dir)?;
+    crate::package::compatibility::preflight_saved_triggers()?;
 
     let tmp_dir_obj = tempfile::tempdir()
         .map_err(|e| SpmError::other(format!("Failed to create temp directory: {e}")))?;
@@ -31,23 +36,32 @@ pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connec
         crate::output::step_warn(format!("Dependency cycles detected: {:?}", resolved.cycles));
     }
 
-    let to_install: Vec<&PackageId> = install_order.iter()
+    let to_install: Vec<&PackageId> = install_order
+        .iter()
         .filter(|p| p.name == name || !db::is_installed(conn, &p.name))
         .collect();
 
     let all_names: Vec<&str> = install_order.iter().map(|p| p.name.as_str()).collect();
     if !verify::prompt_before_install(&[name], &all_names, yes)? {
-        return Err(SpmError::other(format!("Installation of '{name}' cancelled.")));
+        return Err(SpmError::other(format!(
+            "Installation of '{name}' cancelled."
+        )));
     }
 
-    crate::output::step_info(format!("Downloading {} packages for sandbox...", to_install.len()));
+    crate::output::step_info(format!(
+        "Downloading {} packages for sandbox...",
+        to_install.len()
+    ));
 
-    let download_results: Vec<(String, SpmResult<()>)> = to_install.par_iter().map(|pkg_id| {
-        let pkg_tmp = format!("{}/{}", tmp_dir, pkg_id.name);
-        let _ = fs::create_dir_all(&pkg_tmp);
-        let result = sandbox_download_package(&pkg_id.name, &pkg_tmp);
-        (pkg_id.name.clone(), result)
-    }).collect();
+    let download_results: Vec<(String, SpmResult<()>)> = to_install
+        .par_iter()
+        .map(|pkg_id| {
+            let pkg_tmp = format!("{}/{}", tmp_dir, pkg_id.name);
+            let _ = fs::create_dir_all(&pkg_tmp);
+            let result = sandbox_download_package(&pkg_id.name, &pkg_tmp);
+            (pkg_id.name.clone(), result)
+        })
+        .collect();
 
     for (pkg_name, result) in &download_results {
         if let Err(e) = result {
@@ -58,6 +72,15 @@ pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connec
         }
     }
 
+    // Preflight the complete downloaded batch before extracting into its live sandbox.
+    let mut scripts_list = Vec::new();
+    for pkg_id in &to_install {
+        let scripts =
+            extract_sandbox_scripts(&pkg_id.name, &format!("{}/{}", tmp_dir, pkg_id.name))?;
+        crate::package::compatibility::preflight_nonhost(&pkg_id.name, &scripts)?;
+        scripts_list.push((pkg_id.name.clone(), scripts));
+    }
+    fs::create_dir_all(&sandbox_dir)?;
     for pkg_id in &install_order {
         if pkg_id.name != name && db::is_installed(conn, &pkg_id.name) {
             continue;
@@ -71,27 +94,16 @@ pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connec
     match level {
         "strict" => {
             check_missing_libraries(sandbox_dir_str.as_ref())?;
-            crate::output::step_success(format!("Sandbox '{}' set up (Strict: no system links)", name));
+            crate::output::step_success(format!(
+                "Sandbox '{}' set up (Strict: no system links)",
+                name
+            ));
         }
         "full" => {
             setup_symlink_sandbox(name, sandbox_dir_str.as_ref())?;
         }
         _ => {}
     }
-
-    // Extract scripts before DB commit (but don't run them yet)
-    let run_scripts = level != "strict";
-    let scripts_list: Vec<(String, crate::package::scripts::Scripts)> = if run_scripts {
-        install_order.iter()
-            .filter(|p| p.name == name || !db::is_installed(conn, &p.name))
-            .filter_map(|pkg_id| {
-                let pkg_tmp = format!("{}/{}", tmp_dir, pkg_id.name);
-                extract_sandbox_scripts(&pkg_id.name, &pkg_tmp).ok().map(|s| (pkg_id.name.clone(), s))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let pkg_hash = match crate::util::hash::hash_dir(&sandbox_dir) {
         Ok(h) => {
@@ -144,12 +156,26 @@ pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connec
             // Run scripts AFTER commit — inside chroot into sandbox dir
             for (pkg_name, scripts) in &scripts_list {
                 if let Some(ref preinst) = scripts.preinst {
-                    crate::output::step_info(format!("Running preinst for '{}' in sandbox", pkg_name));
-                    let _ = crate::package::scripts::run_script_in_sandbox(preinst, "install", sandbox_dir_str.as_ref());
+                    crate::output::step_info(format!(
+                        "Running preinst for '{}' in sandbox",
+                        pkg_name
+                    ));
+                    crate::package::scripts::run_script_in_sandbox(
+                        preinst,
+                        "install",
+                        sandbox_dir_str.as_ref(),
+                    )?;
                 }
                 if let Some(ref postinst) = scripts.postinst {
-                    crate::output::step_info(format!("Running postinst for '{}' in sandbox", pkg_name));
-                    let _ = crate::package::scripts::run_script_in_sandbox(postinst, "configure", sandbox_dir_str.as_ref());
+                    crate::output::step_info(format!(
+                        "Running postinst for '{}' in sandbox",
+                        pkg_name
+                    ));
+                    crate::package::scripts::run_script_in_sandbox(
+                        postinst,
+                        "configure",
+                        sandbox_dir_str.as_ref(),
+                    )?;
                 }
             }
 
@@ -165,7 +191,10 @@ pub(super) fn install_sandboxed(name: &str, level: &str, conn: &rusqlite::Connec
     }
 }
 
-fn extract_sandbox_scripts(_name: &str, pkg_tmp: &str) -> SpmResult<crate::package::scripts::Scripts> {
+fn extract_sandbox_scripts(
+    _name: &str,
+    pkg_tmp: &str,
+) -> SpmResult<crate::package::scripts::Scripts> {
     let entries = match fs::read_dir(pkg_tmp) {
         Ok(e) => e,
         Err(_) => return Ok(crate::package::scripts::Scripts::default()),
@@ -219,42 +248,26 @@ fn scan_sandbox_files(sandbox_dir: &Path, _name: &str, tx_id: i64) -> SpmResult<
 fn sandbox_download_package(name: &str, pkg_tmp: &str) -> SpmResult<()> {
     use crate::config::repos;
     let repos_list = repos::load_repos()?;
-    for (_repo_name, repo_config) in &repos_list {
-        match repo_config.source {
-            RepoSource::Deb => {
-                let mirror = repo_config.mirrors.as_ref()
-                    .and_then(|m| m.first().cloned())
-                    .unwrap_or_default();
-                let codename = repo_config.codename.as_deref().unwrap_or("stable");
-                let component = repo_config.components.as_ref()
-                    .and_then(|c| c.first().cloned())
-                    .unwrap_or_default();
-                let result = crate::package::fetch::debian::fetch_debian_package(
-                    name, None, &mirror, codename, &component,
-                );
-                if let Ok(data) = result {
-                    let pkg_path = std::path::Path::new(pkg_tmp).join(format!("{name}.deb"));
-                    if std::fs::write(&pkg_path, &data).is_ok() {
-                        return Ok(());
-                    }
+    let mut failures = Vec::new();
+    for (repo_name, config) in &repos_list {
+        match crate::package::fetch::select_repository_candidate(name, repo_name, config) {
+            Ok(candidate) => {
+                let archive = crate::package::fetch::download::download_candidate(&candidate)?;
+                if candidate.format == PackageFormat::Rpm {
+                    crate::package::fetch::verify::verify_rpm_archive(&archive, config)?;
                 }
+                std::fs::copy(
+                    &archive,
+                    Path::new(pkg_tmp).join(format!("{name}.{}", candidate.format)),
+                )?;
+                return Ok(());
             }
-            RepoSource::Rpm => {
-                if let Some(url) = &repo_config.url {
-                    let result = crate::package::fetch::rpm::fetch_rpm_package(name, None, url.trim_end_matches('/'));
-                    if let Ok(data) = result {
-                        let pkg_path = std::path::Path::new(pkg_tmp).join(format!("{name}.rpm"));
-                        if std::fs::write(&pkg_path, &data).is_ok() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            _ => {}
+            Err(error) => failures.push(error.to_string()),
         }
     }
     Err(SpmError::package_not_found(format!(
-        "Failed to download '{name}' for sandbox install"
+        "Failed to download '{name}' for sandbox install: {}",
+        failures.join("; ")
     )))
 }
 
@@ -265,12 +278,19 @@ fn sandbox_extract_package(name: &str, pkg_tmp: &str, sandbox_dir: &str) -> SpmR
             if p.extension().and_then(|e| e.to_str()) == Some("deb") {
                 return crate::package::deb::extract_deb(&p.to_string_lossy(), sandbox_dir);
             }
+            if p.extension().and_then(|e| e.to_str()) == Some("sam") {
+                crate::package::sam::verify_archive(&p.to_string_lossy())?;
+                crate::package::sam::extract_sam(&p.to_string_lossy(), sandbox_dir)?;
+                return Ok(());
+            }
             if p.extension().and_then(|e| e.to_str()) == Some("rpm") {
                 return crate::package::rpm::extract_rpm(&p.to_string_lossy(), sandbox_dir);
             }
         }
     }
-    tracing::debug!("No package file found in {pkg_tmp} for '{name}' — possibly a native dep already handled");
+    tracing::debug!(
+        "No package file found in {pkg_tmp} for '{name}' — possibly a native dep already handled"
+    );
     Ok(())
 }
 
@@ -287,8 +307,12 @@ fn check_missing_libraries(sandbox_dir: &str) -> SpmResult<()> {
         .collect();
 
     let lib_search = [
-        "/usr/lib", "/usr/lib64", "/lib", "/lib64",
-        "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
     ];
 
     let missing: Vec<String> = elf_files
@@ -303,10 +327,16 @@ fn check_missing_libraries(sandbox_dir: &str) -> SpmResult<()> {
             }
             let mut local = Vec::new();
             for lib in &deps {
-                let found = lib_search.iter().any(|dir| Path::new(dir).join(lib).exists());
+                let found = lib_search
+                    .iter()
+                    .any(|dir| Path::new(dir).join(lib).exists());
                 if !found {
                     let relative = path.strip_prefix(sandbox_dir).unwrap_or(path);
-                    local.push(format!("  {} requires {} (not found)", relative.display(), lib));
+                    local.push(format!(
+                        "  {} requires {} (not found)",
+                        relative.display(),
+                        lib
+                    ));
                 }
             }
             if local.is_empty() {
@@ -356,8 +386,12 @@ fn setup_symlink_sandbox(name: &str, sandbox_dir: &str) -> SpmResult<()> {
                         let link_path = Path::new(&sandbox_lib_dir).join(name_str);
                         if !link_path.exists() {
                             if let Err(e) = std::os::unix::fs::symlink(&path, &link_path) {
-                                tracing::warn!("Failed to create symlink {} -> {}: {}",
-                                    link_path.display(), path.display(), e);
+                                tracing::warn!(
+                                    "Failed to create symlink {} -> {}: {}",
+                                    link_path.display(),
+                                    path.display(),
+                                    e
+                                );
                             }
                         }
                     }
@@ -422,7 +456,8 @@ mod tests {
 
     #[test]
     fn test_scan_sandbox_files_nonexistent_dir() {
-        let records = scan_sandbox_files(Path::new("/nonexistent-sandbox-dir"), "test-pkg", 1).unwrap();
+        let records =
+            scan_sandbox_files(Path::new("/nonexistent-sandbox-dir"), "test-pkg", 1).unwrap();
         assert!(records.is_empty());
     }
 

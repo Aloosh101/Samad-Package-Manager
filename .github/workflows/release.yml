@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+      # Beta artifacts are prepared and verified together before manual publication.
+      - '!v*-beta.*'
 
 permissions:
   contents: write
@@ -85,6 +87,9 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/spm" "dist/spm-${{ matrix.arch }}"
           cp "target/${{ matrix.target }}/release/spmd" "dist/spmd-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/spm-sandbox-worker" "dist/spm-sandbox-worker-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/spm-runtime-worker" "dist/spm-runtime-worker-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/spm-script-worker" "dist/spm-script-worker-${{ matrix.arch }}"
           cp LICENSE LICENSING.md COMMERCIAL_SUPPORT.md FUNDING.md dist/
 
       - name: Upload artifacts
@@ -96,7 +101,7 @@ jobs:
   release:
     name: Create Release
     needs: build
-    if: always() && !cancelled()
+    if: needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,6 +120,9 @@ jobs:
             arch="$(basename "$dir" | sed 's/^spm-//')"
             [ -f "$dir/spm-${arch}" ] && cp "$dir/spm-${arch}" "release/"
             [ -f "$dir/spmd-${arch}" ] && cp "$dir/spmd-${arch}" "release/"
+            [ -f "$dir/spm-sandbox-worker-${arch}" ] && cp "$dir/spm-sandbox-worker-${arch}" "release/"
+            [ -f "$dir/spm-runtime-worker-${arch}" ] && cp "$dir/spm-runtime-worker-${arch}" "release/"
+            [ -f "$dir/spm-script-worker-${arch}" ] && cp "$dir/spm-script-worker-${arch}" "release/"
           done
           cp install.sh release/
           cp LICENSE LICENSING.md COMMERCIAL_SUPPORT.md FUNDING.md release/
@@ -152,4 +160,4 @@ jobs:
         with:
           files: release/*
           generate_release_notes: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -12,19 +12,26 @@ use crate::util::hash;
 const SAM_MAGIC: &[u8; 4] = b"SAM1";
 
 pub fn read_manifest(path: &str) -> SpmResult<Manifest> {
-    let mut file = fs::File::open(path).map_err(|e| SpmError::invalid_format(format!("Failed to open .sam file {path}: {e}")))?;
+    let mut file = fs::File::open(path)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to open .sam file {path}: {e}")))?;
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(|e| SpmError::invalid_format(format!("Failed to read magic: {e}")))?;
+    file.read_exact(&mut magic)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to read magic: {e}")))?;
     if &magic != SAM_MAGIC {
         return Err(SpmError::invalid_format("Invalid .sam file: bad magic"));
     }
 
     let mut len_buf = [0u8; 4];
-    file.read_exact(&mut len_buf).map_err(|e| SpmError::invalid_format(format!("Failed to read manifest length: {e}")))?;
+    file.read_exact(&mut len_buf)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to read manifest length: {e}")))?;
     let manifest_len = u32::from_le_bytes(len_buf) as usize;
+    if manifest_len > 16 * 1024 * 1024 {
+        return Err(SpmError::invalid_format("SAM manifest exceeds 16 MiB"));
+    }
 
     let mut manifest_bytes = vec![0u8; manifest_len];
-    file.read_exact(&mut manifest_bytes).map_err(|e| SpmError::invalid_format(format!("Failed to read manifest: {e}")))?;
+    file.read_exact(&mut manifest_bytes)
+        .map_err(|e| SpmError::invalid_format(format!("Failed to read manifest: {e}")))?;
 
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| SpmError::invalid_format(format!("Failed to parse manifest: {e}")))?;
@@ -39,7 +46,8 @@ pub fn create_sam(
 ) -> SpmResult<()> {
     let mut output = fs::File::create(output_path)
         .map_err(|e| SpmError::other(format!("Failed to create .sam file {output_path}: {e}")))?;
-    output.write_all(SAM_MAGIC)
+    output
+        .write_all(SAM_MAGIC)
         .map_err(|e| SpmError::other(format!("Failed to write magic: {e}")))?;
 
     let manifest_json = serde_json::to_vec(manifest)?;
@@ -56,18 +64,65 @@ pub fn create_sam(
     Ok(())
 }
 
+/// Sign the exact serialized compressed payload and scripts produced by create_sam.
+pub fn sign_archive(path: &str, key_path: &str) -> SpmResult<()> {
+    let bytes = fs::read(path)?;
+    let mut manifest = read_manifest(path)?;
+    let len = u32::from_le_bytes(
+        bytes[4..8]
+            .try_into()
+            .map_err(|_| SpmError::invalid_format("Truncated SAM"))?,
+    ) as usize;
+    let payload = bytes
+        .get(8 + len..)
+        .ok_or_else(|| SpmError::invalid_format("Truncated SAM payload"))?;
+    crate::verify::sign_sam(&mut manifest, payload, key_path)?;
+    let json = serde_json::to_vec(&manifest)?;
+    let mut output = fs::File::create(path)?;
+    output.write_all(SAM_MAGIC)?;
+    output.write_all(&(json.len() as u32).to_le_bytes())?;
+    output.write_all(&json)?;
+    output.write_all(payload)?;
+    Ok(())
+}
+
+pub fn verify_archive(path: &str) -> SpmResult<Manifest> {
+    let bytes = fs::read(path)?;
+    let manifest = read_manifest(path)?;
+    let len = u32::from_le_bytes(
+        bytes[4..8]
+            .try_into()
+            .map_err(|_| SpmError::invalid_format("Truncated SAM"))?,
+    ) as usize;
+    let payload = bytes
+        .get(8 + len..)
+        .ok_or_else(|| SpmError::invalid_format("Truncated SAM payload"))?;
+    crate::verify::verify_sam(&manifest, payload)?;
+    Ok(manifest)
+}
+
 fn compress_to_zstd(input_path: &str, output: &mut fs::File) -> SpmResult<()> {
-    let mut input = fs::File::open(input_path)?;
     let mut encoder = zstd::Encoder::new(output, 3)
         .map_err(|e| SpmError::compression(format!("Failed to create zstd encoder: {e}")))?;
-    std::io::copy(&mut input, &mut encoder)
-        .map_err(|e| SpmError::compression(format!("Failed to compress data: {e}")))?;
-    encoder.finish()
+    if Path::new(input_path).is_dir() {
+        let mut tar = tar::Builder::new(&mut encoder);
+        tar.append_dir_all(".", input_path)?;
+        tar.finish()?;
+    } else {
+        let mut input = fs::File::open(input_path)?;
+        std::io::copy(&mut input, &mut encoder)
+            .map_err(|e| SpmError::compression(format!("Failed to compress data: {e}")))?;
+    }
+    encoder
+        .finish()
         .map_err(|e| SpmError::compression(format!("Failed to finish zstd stream: {e}")))?;
     Ok(())
 }
 
 pub fn extract_sam(path: &str, target_dir: &str) -> SpmResult<(Manifest, Vec<String>)> {
+    extract_sam_mode(path, target_dir, crate::package::extract::ExtractionMode::Host)
+}
+pub(crate) fn extract_sam_mode(path: &str, target_dir: &str, mode: crate::package::extract::ExtractionMode) -> SpmResult<(Manifest, Vec<String>)> {
     let mut file = fs::File::open(path)
         .map_err(|e| SpmError::invalid_format(format!("Failed to open .sam file {path}: {e}")))?;
     let mut magic = [0u8; 4];
@@ -80,40 +135,29 @@ pub fn extract_sam(path: &str, target_dir: &str) -> SpmResult<(Manifest, Vec<Str
     let mut len_buf = [0u8; 4];
     file.read_exact(&mut len_buf)?;
     let manifest_len = u32::from_le_bytes(len_buf) as usize;
+    if manifest_len > 16 * 1024 * 1024 {
+        return Err(SpmError::invalid_format("SAM manifest exceeds 16 MiB"));
+    }
 
     let mut manifest_bytes = vec![0u8; manifest_len];
     file.read_exact(&mut manifest_bytes)?;
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
 
-    let data_dir = Path::new(target_dir).join("data");
-    fs::create_dir_all(&data_dir)?;
-
-    let data_tar = data_dir.with_extension("tar");
-    {
-        let mut decoder = zstd::Decoder::new(&file)
-            .map_err(|e| SpmError::compression(format!("Failed to create zstd decoder: {e}")))?;
-        let mut data_file = fs::File::create(&data_tar)
-            .map_err(|e| SpmError::other(format!("Failed to create data.tar: {e}")))?;
-        std::io::copy(&mut decoder, &mut data_file)
-            .map_err(|e| SpmError::compression(format!("Failed to decompress data: {e}")))?;
-    }
-
+    let decoder = zstd::Decoder::new(&file)
+        .map_err(|e| SpmError::compression(e.to_string()))?
+        .single_frame();
+    let data = crate::package::extract::read_bounded(
+        decoder,
+        crate::package::extract::MAX_EXPANDED_BYTES,
+    )?;
+    let mut archive = tar::Archive::new(data.as_slice());
     let mut extracted_files = Vec::new();
-    let tar_file = fs::File::open(&data_tar)?;
-    let mut archive = tar::Archive::new(tar_file);
     for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        let target_path = Path::new(target_dir).join(&path);
-        crate::package::store::sanitize_relative(&target_path)?;
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        entry.unpack(&target_path)?;
-        extracted_files.push(path.to_string_lossy().to_string());
+        let entry = entry?;
+        extracted_files.push(entry.path()?.to_string_lossy().to_string());
     }
-
-    let _ = fs::remove_file(&data_tar);
+    let mut archive = tar::Archive::new(data.as_slice());
+    crate::package::extract::deb::extract_safe_mode(&mut archive, Path::new(target_dir), mode)?;
 
     Ok((manifest, extracted_files))
 }
@@ -171,7 +215,10 @@ pub fn scan_sam_sonames(path: &str) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!("spm-elf-scan-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let result = (|| -> SpmResult<Vec<String>> {
-        let (_manifest, files) = extract_sam(path, dir.to_str().ok_or_else(|| SpmError::other("bad tmpdir"))?)?;
+        let (_manifest, files) = extract_sam(
+            path,
+            dir.to_str().ok_or_else(|| SpmError::other("bad tmpdir"))?,
+        )?;
         let mut sonames = Vec::new();
         for file in &files {
             let fpath = dir.join(file);
@@ -180,7 +227,10 @@ pub fn scan_sam_sonames(path: &str) -> Vec<String> {
             }
             // Check ELF magic
             let mut magic = [0u8; 4];
-            if fs::File::open(&fpath).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
+            if fs::File::open(&fpath)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_err()
+            {
                 continue;
             }
             if &magic != b"\x7fELF" {
@@ -219,30 +269,22 @@ pub fn scan_sam_sonames(path: &str) -> Vec<String> {
 
 pub fn fetch_and_convert(name: &str, output_path: &Path) -> SpmResult<()> {
     let repos = crate::config::repos::load_repos()?;
-    let cache_dir = crate::config::paths::repos_cache_dir();
 
     for (repo_name, config) in &repos {
-        let repo_cache = cache_dir.join("native").join(repo_name).join("repo-index.json");
-        if !repo_cache.exists() {
+        if config.source != crate::types::RepoSource::Native {
             continue;
         }
-        let content = match fs::read_to_string(&repo_cache) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let index: crate::types::RepoIndex = match serde_json::from_str(&content) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
+        let index = crate::config::repos::authenticated_repo_index(repo_name, config)?;
         for pkg in &index.packages {
             if pkg.name == name {
                 if let Some(repo_url) = &config.url {
                     let base = repo_url.trim_end_matches('/');
                     let dl_url = format!("{}/{}", base, pkg.filename);
-                    let response = ureq::get(&dl_url)
-                        .call()
-                        .map_err(|e| SpmError::network(format!("Failed to download {dl_url}: {e}")))?;
-                    let body = response.into_body()
+                    let response = ureq::get(&dl_url).call().map_err(|e| {
+                        SpmError::network(format!("Failed to download {dl_url}: {e}"))
+                    })?;
+                    let body = response
+                        .into_body()
                         .read_to_vec()
                         .map_err(|e| SpmError::network(format!("Read error: {e}")))?;
                     let actual_hash = crate::util::hash::hash_bytes(&body);
@@ -367,7 +409,8 @@ mod tests {
         let manifest = create_test_manifest();
         create_sam(&manifest, &data_path, None, sam_path.to_str().unwrap()).unwrap();
 
-        let (read_manifest, files) = extract_sam(sam_path.to_str().unwrap(), extract_dir.to_str().unwrap()).unwrap();
+        let (read_manifest, files) =
+            extract_sam(sam_path.to_str().unwrap(), extract_dir.to_str().unwrap()).unwrap();
 
         assert_eq!(read_manifest.name, "test-pkg");
         assert!(files.contains(&"file1.txt".to_string()));
@@ -390,10 +433,26 @@ mod tests {
         let sam_path = dir.join("output.sam");
 
         let manifest = create_test_manifest();
-        create_sam(&manifest, &data_path, Some(&meta_path), sam_path.to_str().unwrap()).unwrap();
+        create_sam(
+            &manifest,
+            &data_path,
+            Some(&meta_path),
+            sam_path.to_str().unwrap(),
+        )
+        .unwrap();
 
-        let (_manifest, files) = extract_sam(sam_path.to_str().unwrap(), dir.join("extracted").to_str().unwrap()).unwrap();
+        let (_manifest, files) = extract_sam(
+            sam_path.to_str().unwrap(),
+            dir.join("extracted").to_str().unwrap(),
+        )
+        .unwrap();
         assert!(files.contains(&"file1.txt".to_string()));
+        let scripts = crate::package::scripts::extract_sam_scripts(
+            sam_path.to_str().unwrap(),
+            dir.join("scripts_out").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scripts.preinst.as_deref(), Some("#!/bin/sh\necho preinst"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -418,7 +477,10 @@ mod tests {
         let empty_path = dir.join("empty.sam");
         std::fs::write(&empty_path, b"").unwrap();
 
-        let result = extract_sam(empty_path.to_str().unwrap(), dir.join("out").to_str().unwrap());
+        let result = extract_sam(
+            empty_path.to_str().unwrap(),
+            dir.join("out").to_str().unwrap(),
+        );
         assert!(result.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -17,8 +17,10 @@ pub struct SpmPrompts;
 impl SpmPrompts {
     /// Ask the user to confirm installing a set of packages.
     pub fn confirm_install(packages: &[PackageInfo]) -> Result<bool, dialoguer::Error> {
-        let mut theme = ColorfulTheme::default();
-        theme.prompt_suffix = console::style(" ".to_string());
+        let theme = ColorfulTheme {
+            prompt_suffix: console::style(" ".to_string()),
+            ..ColorfulTheme::default()
+        };
 
         println!("\n{}", "The following packages will be installed:".bold());
         for pkg in packages {
@@ -43,8 +45,10 @@ impl SpmPrompts {
         foreign_mgr: PackageManager,
         options: &[ResolutionOption],
     ) -> Result<usize, dialoguer::Error> {
-        let mut theme = ColorfulTheme::default();
-        theme.prompt_suffix = console::style(" ".to_string());
+        let theme = ColorfulTheme {
+            prompt_suffix: console::style(" ".to_string()),
+            ..ColorfulTheme::default()
+        };
 
         println!(
             "\n{}",
@@ -86,8 +90,10 @@ impl SpmPrompts {
         foreign_mgr: PackageManager,
         pid: u32,
     ) -> Result<ForeignTouchAction, dialoguer::Error> {
-        let mut theme = ColorfulTheme::default();
-        theme.prompt_suffix = console::style(" ".to_string());
+        let theme = ColorfulTheme {
+            prompt_suffix: console::style(" ".to_string()),
+            ..ColorfulTheme::default()
+        };
 
         println!("\n{}", "⚠ Attempt to modify SPM files".red().bold());
         println!("  File: {}", path.display().to_string().cyan());

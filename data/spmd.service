@@ -1,19 +1,19 @@
 [Unit]
-Description=SPM Package Manager Daemon
-Requires=spmd.socket
-After=network.target spmd.socket
+Description=SPM Daemon — privileged package operations
+Documentation=man:spmd(8)
+After=network.target local-fs.target
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/spmd
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
-StandardOutput=journal
-StandardError=journal
-PrivateTmp=yes
-NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=/run/spm.sock /var/lib/spm /var/cache/spm
+Environment=RUST_LOG=info
+# Package deployment must write FHS links and configuration on the host.
+ProtectSystem=false
+Delegate=cpu memory pids
+DelegateSubgroup=daemon
 
 [Install]
 WantedBy=multi-user.target

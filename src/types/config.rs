@@ -8,6 +8,17 @@ use super::package::PackageFormat;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub source: RepoSource,
+    /// Each endpoint describes one logical repository with alternative mirrors.
+    pub metalink: Option<Vec<String>>,
+    pub mirrorlist: Option<Vec<String>>,
+    /// detached (default) or https-metalink for RPM metadata.
+    pub metadata_auth: Option<String>,
+    /// Optional strict age bound for non-expiring Debian metadata. Immutable
+    /// distribution base snapshots may omit it; refreshes still reject rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_max_age_days: Option<u32>,
+    /// Full OpenPGP certificate fingerprints allowed for this repository.
+    pub key_fingerprints: Option<Vec<String>>,
     pub priority: Option<u32>,
     pub distro: Option<String>,
     pub codename: Option<String>,
@@ -53,10 +64,7 @@ pub struct SpmConfig {
     pub sandbox_path: Option<String>,
     pub log_level: Option<String>,
     pub auto_snapshot: Option<bool>,
-    pub prefer_newest: Option<bool>,
     pub auto_update_interval: Option<u64>,
-    /// Preferred repo source: "apt", "dnf", or "native"
-    pub preferred_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +111,6 @@ pub struct RepoIndex {
     pub packages: Vec<RepoIndexRecord>,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +119,9 @@ mod tests {
     fn test_repo_source_deser_deb() {
         let toml_str = r#"source = "deb""#;
         #[derive(Deserialize)]
-        struct Wrap { source: RepoSource }
+        struct Wrap {
+            source: RepoSource,
+        }
         let w: Wrap = toml::from_str(toml_str).unwrap();
         assert_eq!(w.source, RepoSource::Deb);
     }
@@ -121,7 +130,9 @@ mod tests {
     fn test_repo_source_deser_rpm() {
         let toml_str = r#"source = "rpm""#;
         #[derive(Deserialize)]
-        struct Wrap { source: RepoSource }
+        struct Wrap {
+            source: RepoSource,
+        }
         let w: Wrap = toml::from_str(toml_str).unwrap();
         assert_eq!(w.source, RepoSource::Rpm);
     }
@@ -130,7 +141,9 @@ mod tests {
     fn test_repo_source_deser_native() {
         let toml_str = r#"source = "native""#;
         #[derive(Deserialize)]
-        struct Wrap { source: RepoSource }
+        struct Wrap {
+            source: RepoSource,
+        }
         let w: Wrap = toml::from_str(toml_str).unwrap();
         assert_eq!(w.source, RepoSource::Native);
     }
