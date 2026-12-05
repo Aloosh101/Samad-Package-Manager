@@ -23,13 +23,13 @@ SPM manages packages from `.deb`, `.rpm`, and its native `.sam` formats through 
 
 ---
 
-## Quick Install
+## Download the beta
 
-```bash
-curl -fsSL https://github.com/Aloosh101/Samad-Package-Manager/releases/latest/download/install.sh | sudo bash
-```
+Download the matched five-binary bundle from the public
+[0.4.0 beta release](https://github.com/Aloosh101/Samad-Package-Manager/releases/tag/v0.4.0-beta.1).
+Read its requirements and verify `checksums.txt` before installation. This beta
+provides Linux x86_64 GNU binaries; it is not the stable `latest` release channel.
 
-This auto-detects your architecture and installs the pre-built binary. No Rust toolchain required.
 
 ---
 
@@ -62,7 +62,7 @@ This auto-detects your architecture and installs the pre-built binary. No Rust t
 | File conflict detection + resolution | Foreign ownership protected; scoped cooperative guardian handoff |
 | Extraction without dpkg/rpm commands | Implemented; host integration is separate |
 | Cross-distro install (`.deb` on Fedora, `.rpm` on Debian) | Experimental |
-| Thin-client daemon architecture (`spm` → socket → `spmd`) | ✅ |
+| Authenticated daemon coordination with central storage and session launchers | Implemented; personal-scope plan activation remains incomplete |
 | Self-update (`spm self-update`) | ✅ |
 | Offline LAN distribution | Planned; local Unix socket is not LAN transport |
 | Btrfs snapshot integration | Offline recovery staging; no live root replacement |
@@ -82,9 +82,9 @@ This auto-detects your architecture and installs the pre-built binary. No Rust t
 
 ## Quick Start
 
-Following the repository's GPL publication, previous binary releases have been
-retired. [Build and install from source](#build-from-source) until a new binary
-release is published, then start the daemon before running the commands below.
+The [0.4.0 beta](https://github.com/Aloosh101/Samad-Package-Manager/releases/tag/v0.4.0-beta.1) includes a matched five-binary Linux x86_64 bundle.
+Read its platform requirements and installation notes, or [build from source](#build-from-source).
+Package-management commands require the daemon.
 
 ```bash
 # Add Debian repo
@@ -106,9 +106,8 @@ spm install figlet
 git clone https://github.com/Aloosh101/Samad-Package-Manager spm
 cd spm
 cargo build --release
-sudo cp target/release/spm /usr/local/bin/spm
-sudo cp target/release/spmd /usr/local/bin/spmd
-sudo spmd                           # Start the daemon (required for all operations)
+sudo install -m 0755 target/release/{spm,spmd,spm-sandbox-worker,spm-runtime-worker,spm-script-worker} /usr/local/bin/
+sudo spmd                           # Start the daemon for package management
 ```
 
 ### Requirements
@@ -120,38 +119,42 @@ sudo spmd                           # Start the daemon (required for all operati
 
 ---
 
-## Architecture (Thin Client Model)
+## Architecture: shared storage and managed application environments
 
-```
-                     spm (CLI)
-                    thin client
-                        │
-                        ▼
-                  Unix Socket            ← if spmd is down, spm fails
-                /run/spm.sock
-                        │
-                   ┌────┴────┐
-                   │  spmd   │  Tokio async daemon (root)
-                   └────┬────┘
-                        │
-                  ┌─────┴─────┐
-                  │ Auth      │  SO_PEERCRED · rate-limit · concurrency
-                  └─────┬─────┘
-                        │
-               ┌────────┴────────┐
-               │                 │
-               ▼                 ▼
-         System Install      User Install
-        (root / spm group)   (~/.local)
-               │                 │
-               ▼                 ▼
-         /var/lib/spm/      ~/.local/share/spm/
-           ├─ store/          ├─ store/
-           ├─ metadata.db     ├─ history.sqlite
-           └─ cache/          └─ bin/
+```mermaid
+flowchart TD
+    CLI[spm CLI: arguments, review and confirmation] --> IPC[Local Unix socket with kernel peer credentials]
+    IPC --> D[spmd: authorize, prepare, transact and activate]
+    D --> DB[Central metadata database and recovery journals]
+    D --> STORE[Central immutable package store]
+    D --> ENV[Per-application descriptors and retained generations]
+    ENV --> STORE
+    D --> CACHE[Central repository and archive caches]
+    D --> WORK[Bounded workers for private initialization]
+    ENV --> RUN[User-session launcher and runtime worker]
+    RUN --> STORE
+    RUN --> HOST[Verified compatible host libraries]
+    CLI --> LOCAL[Local help, completions and application launch]
 ```
 
-See [docs/architecture.md](docs/architecture.md) for a full breakdown.
+`spmd` coordinates package management and owns central state; it is not just a
+storage server. Applications share immutable payloads while retaining independent
+provider selections and permission policies. There is no separate managed package
+store or history database in every user's home. User-facing entry points and
+application data are distinct from central package storage.
+
+The main payload store is `/var/lib/spm/store`, with application descriptors under
+`/var/lib/spm/environments` and metadata in `/var/lib/spm/metadata.db`. Downloads
+and repository metadata live under `/var/cache/spm`. The legacy personal-install
+backend additionally uses the shared `/var/spm/packages` cache. New personal-scope
+plan activation remains incomplete; the graph does not claim it is available.
+
+Package-management requests require the daemon. Local help, completions and
+persisted environment launching do not all traverse the socket. Runtime workers
+run in the invoking session, not as a permanent root application process.
+
+See [architecture](docs/architecture.md) and the illustrated
+[DEB/RPM installation flow](docs/package-installation-flow.md).
 
 ---
 

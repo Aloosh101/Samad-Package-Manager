@@ -4,7 +4,37 @@
 
 SPM is a universal Linux package manager written in Rust. It installs `.deb`, `.rpm`, and native `.sam` packages across distributions with BLAKE3 content-addressed deduplication, PubGrub dependency resolution, Linux namespace sandboxing, Ed25519 signature verification, and atomic SQLite transactions.
 
-**Thin-client model**: `spm` (CLI) never executes operations directly — every command is sent via a Unix socket to `spmd` (daemon), which authenticates via `SO_PEERCRED`, rate-limits, and executes. If `spmd` is unreachable, `spm` fails immediately. There is no fallback to direct execution.
+SPM separates a user-facing CLI, an authenticated package-management daemon,
+central storage and session workers. The CLI presents plans and collects consent;
+`spmd` authorizes requests using `SO_PEERCRED` and coordinates repository updates,
+dependency resolution, preparation, transactions, activation and recovery.
+It is not just a store service. Help, completions and persisted application
+launching have local paths; the CLI is not a relay for every operation.
+
+```mermaid
+flowchart TD
+    CLI[spm: review and consent] --> SOCK[Unix socket: authenticate and authorize]
+    SOCK --> D[spmd package-management coordinator]
+    D --> RES[Authenticated metadata, solving and runtime planning]
+    RES --> ST[Central immutable package store]
+    D --> DB[Central SQLite metadata and durable journals]
+    D --> ENV[Application descriptors and retained generations]
+    ENV --> ST
+    D --> W[Bounded private initialization workers]
+    CLI --> LAUNCH[Local session launch]
+    LAUNCH --> ENV
+    LAUNCH --> R[Runtime confinement worker when required]
+    R --> ST
+```
+
+Scope controls ownership and availability, not a separate copy of the package
+store for each user. Environment descriptors select immutable objects and verified
+host providers. User commands and writable application data are separate from
+read-only shared payloads. Personal-scope plan activation remains incomplete;
+legacy personal installs use a shared system cache and user-owned command links.
+
+For the complete preparation/download/activation sequence and sharing examples,
+see [the illustrated installation guide](package-installation-flow.md).
 
 ---
 
@@ -17,21 +47,27 @@ SPM is a universal Linux package manager written in Rust. It installs `.deb`, `.
 | **Content-addressed storage** — same bytes stored once | BLAKE3 hash → `store/{origin}/{shard}/{hash}/file` in `src/store/deduplication.rs` |
 | **Cross-distro sovereignty** — no vendor lock-in | `RepoSource::Deb/Rpm/Native` + smart mode with process-local loader isolation in `src/package/install/mod.rs` |
 | **Sandbox-first security** — isolation levels from PATH-only to full seccomp+landlock | `SandboxBuilder` in `src/package/sandbox/mod.rs` |
-| **Thin client** — `spm` is a pure relay to `spmd` | All 27+ commands sent as JSON over `/run/spm.sock`; `spm` fails if daemon is down |
-| **Offline-first LAN** — local cache + peer discovery | Dependency cache with TTL in `src/package/resolver/cache.rs` |
+| **Daemon coordination** | Package-management requests use authenticated JSON over `/run/spm.sock`; local CLI and session-launch paths also exist |
+| **Local caching** | Repository/archive caching; LAN distribution remains planned |
 | **Transparency** — every operation logged, every file tracked | SQLite `transactions` + `files` tables in `src/db/` |
 
 ---
 
 ## Binaries
 
-### `src/bin/spm.rs` — CLI Entry Point (25 lines)
+### `src/bin/spm.rs` — CLI entry point
 
-Initialises `tracing_subscriber`, parses `SpmArgs` via clap, sends the command as JSON to `spmd` via `/run/spm.sock`, and prints the response. If `spmd` is unreachable, prints an error and exits.
+Initialises logging and parses arguments. The CLI implements local help, completion, review and session-launch paths and sends package-management requests to the daemon. A daemon outage blocks operations requiring it.
 
-### `src/bin/spmd.rs` — Daemon Entry Point (24 lines)
+### `src/bin/spmd.rs` — Daemon entry point
 
 Starts the Tokio-based daemon server loop. Must run as root. Listens on `/run/spm.sock`, authenticates via `SO_PEERCRED`, dispatches to handlers.
+
+Three further binaries enforce worker boundaries: `spm-sandbox-worker` handles
+sandboxed launches and identity-dropped user link publication;
+`spm-runtime-worker` handles the validated runtime wrapper path; and
+`spm-script-worker` runs explicitly authorized private initialization. These are
+separate roles, not three more package stores. Install all five matching binaries.
 
 ---
 
@@ -168,7 +204,7 @@ src/
 
 ### `args.rs` (~800 lines) — Command Definitions + Dispatch
 
-Clap derive structs organising 30+ subcommands. Every command is dispatched via `client::send_command(action, params)` which serialises the request and sends it to `spmd` over a Unix socket. The CLI never executes package operations directly.
+Clap derive structs organising 30+ subcommands. Package-management requests use `client::send_command(action, params)` over a Unix socket. Local help, completions and session launch do not require that dispatch.
 
 | Command | Alias | Purpose |
 |---------|-------|---------|
@@ -296,10 +332,12 @@ Centralised path resolution for all SPM directories.
 | `/etc/spm/repos.d/` | Repo definitions |
 | `/var/lib/spm/metadata.db` | SQLite database |
 | `/var/lib/spm/store/` | Content-addressed store |
-| `/var/lib/spm/cache/` | Download cache |
+| `/var/cache/spm/` | Repository and archive caches |
+| `/var/lib/spm/environments/` | Application descriptors, views and retained generations |
+| `/var/spm/packages/` | Legacy personal-install shared payload cache |
 | `/var/lib/spm/sandboxes/` | Sandbox roots |
 | `/run/spm.sock` | Daemon socket |
-| `/usr/libexec/spm/backend/` | Bundled backends |
+| `~/.local/bin/` | User-owned entry points; no per-user central store |
 
 ### `libmap.rs` (~180 lines) — Library Name Mapping
 Cross-distro library mapping: deb ↔ rpm ↔ soname. Used by smart mode to translate library requirements between distributions.
@@ -357,7 +395,7 @@ Installs `.deb`/`.rpm`/`.sam` files from disk. Parses format, extracts, records 
 Creates an isolated symlink farm. Files are hardlinked from the store into `/var/lib/spm/sandboxes/{name}/`.
 
 ### `install/user.rs` (~235 lines) — User-Mode Install
-Non-root installs into user's home directory (`~/.local/spm/`). Files hardlinked from global store.
+The legacy personal backend retains payloads in the central `/var/spm/packages` cache and records ownership in the central database. It publishes verified links in the actual user's `~/.local/bin` after dropping identity. It does not create a package store and history database in every home. The newer scope-aware environment activation path is not yet complete.
 
 ### `fetch/mod.rs` (~1100 lines) — Package Fetching
 ```
@@ -654,28 +692,31 @@ On error:
 
 ---
 
-## Directory Layout
+## Directory layout
 
-```
+Default paths below can be changed where configuration supports it; temporary
+fixtures also redirect state with `SPM_ROOT`.
+
+```text
 /var/lib/spm/
-├── store/
-│   ├── deb/{shard}/{hash}/file     # Debian package contents
-│   ├── rpm/{shard}/{hash}/file     # RPM package contents
-│   └── sam/{shard}/{hash}/file     # Native SPM package contents
-├── metadata.db                      # SQLite database
-├── cache/                           # Download cache
-├── sandboxes/                       # Sandbox environments
-└── repos.d/                         # Repository configurations
-
+  metadata.db                 central package and ownership metadata
+  store/{origin}/{shard}/{hash}/  immutable package payload trees
+  environments/               application descriptors, views and generations
+  sandboxes/                  legacy sandbox records and roots
+  scripts/                    retained script records
+/var/cache/spm/
+  repos/                      authenticated repository metadata
+  archives/                   downloaded archives
+  packages/                   shared file/archive cache
+/var/spm/packages/            legacy personal-install shared package payloads
 /etc/spm/
-├── spm.conf                         # Main configuration (TOML)
-└── repos.d/
-    └── {name}.list                  # Repository definitions (TOML)
-
-/run/spm.sock                        # Daemon Unix socket
-
-/usr/libexec/spm/backend/
-├── dpkg                             # Bundled dpkg backend
-├── rpm                              # Bundled rpm backend
-└── (retired compatibility paths; no bundled package engine)
+  spm.conf
+  repos.d/
+  trusted-keys/
+/run/spm.sock                 authenticated local daemon endpoint
+~/.local/bin/                 user-owned command links or launchers
 ```
+
+The package store and file-level shared-library deduplication are separate
+mechanisms. A store object is not a writable per-application installation root.
+There is no bundled native package-engine fallback.
