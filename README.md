@@ -173,18 +173,16 @@ cargo clippy --offline --locked -j1 --all-targets -- -D warnings
 
 ## Project Status
 
-SPM is an **experimental beta** (local v0.4.0). Package-management operations and the
+SPM is an **experimental beta** (v0.4.0-beta.1). Package-management operations and the
 client/daemon architecture are implemented, but transactional recovery, trust
 verification, dependency enforcement and sandbox integration still have known
 gaps. Cross-distribution and architecture coverage is not a production-safety
 guarantee. See [hardening status](docs/hardening-status.md) for implemented
 protections, compatibility changes and remaining work.
 
-### Current local v0.4.0 — Capabilities and managed runtimes
+### v0.4.0 beta — Capabilities and managed runtimes
 
-The version was deliberately renamed to `0.4.0` for this local build; it includes
-work implemented after the historical 0.4.5 installation. This does not publish or
-replace GitHub release assets. Historical version headings below are retained.
+Local development additions previously numbered 0.4.x were consolidated into 0.4.0 because the latest public release at the time was older than 0.4.0. All those additions are retained.
 
 - RPM package and virtual capabilities retain version ranges, architectures and actual providers.
 - Managed roots resolve absolute links across package objects and bind compatible shared libraries read-only.
@@ -193,34 +191,34 @@ replace GitHub release assets. Historical version headings below are retained.
 - Personal application activation remains disabled; unsupported script/runtime adapters block explicitly. Library availability does not grant root scripts or application permissions.
 - See [implementation limits](docs/capability-runtime-implementation-2026-12-05.md) and [verification results](docs/verification-2026-12-05-capability-runtime.md). Available tests passed; the full MVP acceptance plan remains open.
 
-### v0.4.5 — Explicit exceptions and private script compatibility
+### Local development 0.4.5 — Explicit exceptions and private script compatibility
 
 - Local paths are resolved before daemon dispatch; local archive verification uses a private byte snapshot.
 - Missing-signature consent and uncontained host-script consent are separate, digest-bound typed decisions.
 - Fresh Debian environments can retain an unsupported-script request for one bounded private attempt, with inspection, cancellation and explicit renewal.
 - Five-binary bundles include the dedicated script worker; general compatibility has documented platform/helper/lifecycle limits.
 
-### v0.4.4 — Repository channels and external discovery
+### Local development 0.4.4 — Repository channels and external discovery
 
 - Select application sources with `--repo`; default choices use configured channel priorities.
 - Installed applications retain their source across upgrades; explicit channel changes show prior/new builds and downgrade warnings.
 - `sync` now discovers desktop applications and executable candidates in accessible paths, without reading system package databases or adopting ownership.
 - Previous family/version-selection switches and global source preferences are removed.
 
-### v0.4.3 — Application environments (experimental)
+### Local development 0.4.3 — Application environments (experimental)
 
 - Shared immutable dependencies, inspected host/private library selection and English batch recommendations.
 - Desktop launchers, independent resource limits, recoverable activation and environment-preserving upgrades.
 - Restricted and Strict currently share one conservative policy. Steam GUI support and automatic generation retirement remain unverified or unsupported; see [application environments](docs/application-environments.md).
 
-### v0.4.2 — Native maintainer actions and verified handoff
+### Local development 0.4.2 — Native maintainer actions and verified handoff
 
 - Compile supported shell syntax into native account, directory, service and linker-cache actions; unknown operations fail whole-batch preflight.
 - Bind service actions to units shipped by the same package, and prevent host actions from user/sandbox installs.
 - Persist native action progress with explicit recovery through `spm native-actions`.
 - Guardian can finalize a verified externally started systemd service invocation; failed or unverifiable outcomes preserve recovery evidence.
 
-### v0.4.1 — Native execution boundary and search catalog
+### Local development 0.4.1 — Native execution boundary and search catalog
 
 - Guardian no longer launches native package managers; explicit frozen-cgroup attachment preserves transaction approval and reconciliation.
 - Unknown maintainer scripts and unsupported RPM transaction/trigger phases fail preflight; no shell or package-engine fallback.

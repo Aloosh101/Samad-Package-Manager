@@ -2,6 +2,8 @@
 
 **Your System. Your Packages. Your Freedom.**
 
+Local development additions previously numbered 0.4.x were consolidated into 0.4.0 because the latest public release at the time was older than 0.4.0. All those additions are retained.
+
 The public beta is `v0.4.0-beta.1`; the CLI reports core version `0.4.0`.
 Install all five matching binaries. This release supplies Linux x86_64 GNU
 binaries referencing GLIBC interfaces through 2.39; other architectures are not

@@ -2,6 +2,8 @@
 
 **Your System. Your Packages. Your Freedom.**
 
+Local development additions previously numbered 0.4.x were consolidated into 0.4.0 because the latest public release at the time was older than 0.4.0. All those additions are retained.
+
 This is a prerelease for evaluation, not a declaration of universal package or
 desktop compatibility. The package core version and CLI version are `0.4.0`;
 the distribution tag is `v0.4.0-beta.1`. Workers expose their own protocol checks.

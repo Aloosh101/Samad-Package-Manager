@@ -2,12 +2,11 @@
 
 **Your System. Your Packages. Your Freedom.**
 
-This checkout is named **0.4.0** at the owner's explicit request. It contains the
-current capability/runtime work implemented after the earlier local 0.4.5 build;
-the lower version number does not restore old source or remove those changes.
-Historical release notes, handoffs and test evidence retain their original
-version labels. No GitHub release, tag, commit or push is part of this rollout.
-Published release downloads and self-update can select a different build.
+Local development additions previously numbered 0.4.x were consolidated into 0.4.0 because the latest public release at the time was older than 0.4.0. All those additions are retained.
+
+This document records the local rollout. The public beta is now available as
+[0.4.0 beta 1](https://github.com/Aloosh101/Samad-Package-Manager/releases/tag/v0.4.0-beta.1).
+Dated verification records below describe their original builds.
 
 ## Current behavior
 
